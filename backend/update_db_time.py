@@ -9,10 +9,7 @@ with engine.begin() as conn:
         ("portfolios", ["created_at", "updated_at"]),
         ("trades", ["timestamp"]),
         ("futures_trades", ["timestamp"]),
-        ("ai_insights", ["created_at"]),
-        ("futures_ai_insights", ["created_at"]),
         ("engine_logs", ["timestamp"]),
-        ("daily_optimization_results", ["timestamp"])
     ]
     for table, cols in tables:
         for col in cols:

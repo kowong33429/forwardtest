@@ -2,12 +2,11 @@ import os
 import time
 import traceback
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import logging
 import json
 import numpy as np
-from database import SessionLocal, Portfolio, Position, Trade, AIInsight, EngineLog, FuturesPosition, FuturesTrade
+from database import SessionLocal, Portfolio, Position, Trade, EngineLog, FuturesPosition, FuturesTrade
 from services import binance_service, mt5_service
 import inspect
 
@@ -27,8 +26,6 @@ def safe_dumps(data):
     return json.dumps(data, cls=NpEncoder)
 
 from algorithms import data_fetcher
-from agents.ai_agent import async_generate_trade_insight_worker
-from agents.ai_agent import async_generate_trade_insight_worker
 import importlib
 from logger_setup import setup_logger, set_trace_id
 import uuid
@@ -38,9 +35,6 @@ logger = setup_logger("TradingEngine")
 # Global lock dictionary to prevent race conditions per algorithm
 engine_locks = {}
 lock_for_locks = threading.Lock()
-
-# Bounded executor to prevent thread explosion and OOM
-ai_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="AI_Insight")
 
 def cleanup_old_logs(db):
     """
@@ -56,9 +50,7 @@ def cleanup_old_logs(db):
         cutoff_date = datetime.utcnow() - timedelta(days=retention_days)
         
         deleted_count = db.query(EngineLog).filter(EngineLog.timestamp < cutoff_date).delete(synchronize_session=False)
-        from database import DailyOptimizationResult
-        deleted_opt_count = db.query(DailyOptimizationResult).filter(DailyOptimizationResult.timestamp < cutoff_date).delete(synchronize_session=False)
-        if deleted_count > 0 or deleted_opt_count > 0:
+        if deleted_count > 0:
             db.commit()
             logger.info(f"Cleaned up {deleted_count} old engine logs older than {retention_days} days (before {cutoff_date}).")
     except Exception as e:
@@ -142,13 +134,58 @@ def monitor_forex_positions(portfolio_id: int):
         db.close()
 
 
-def tick_engine(algo_name=None):
+def mt5_order_comment(portfolio_id):
+    """MT5 order comment that tags which portfolio opened the order (several portfolios can share one MT5 account)."""
+    return f"FT-P{portfolio_id}"
+
+def _algo_module(portfolio):
+    if not portfolio.file_name:
+        return None
+    try:
+        return importlib.import_module(f"algorithms.{portfolio.file_name.replace('.py', '')}")
+    except Exception as e:
+        logger.error(f"Failed to load algorithm {portfolio.file_name}: {e}")
+        return None
+
+
+def _is_orders_mode(portfolio):
+    mod = _algo_module(portfolio)
+    return getattr(mod, "MODE", None) == "orders"
+
+
+def run_orders_portfolio(db, portfolio):
+    """Run an orders-mode algorithm: it reads Binance itself and opens / closes its own lots (paper or real)."""
+    mod = _algo_module(portfolio)
+    lines = []
+
+    def log(msg):
+        logger.info(f"  [{portfolio.algorithm_name}] {msg}")
+        lines.append(str(msg))
+    try:
+        summary = mod.run(db, portfolio, log)
+        status = "ok"
+    except Exception as e:
+        db.rollback()
+        summary = {"error": str(e)}
+        status = "error"
+        log(f"ERROR: {e}")
+        logger.error(traceback.format_exc())
+    db.add(EngineLog(portfolio_id=portfolio.id, logs_json=safe_dumps({
+        "SYSTEM": {"decision_logic": "\n".join(lines[-200:]), "status": status, "summary": summary}})))
+    db.commit()
+
+
+def tick_engine(algo_name=None, portfolio_id=None):
     """
     Core paper trading engine loop.
-    Supports running a specific algorithm or all of them.
+    Supports running a single portfolio (by id, or by name for backward compatibility) or all of them.
+    Paused portfolios are always skipped.
     """
     # Get or create a lock for this specific execution scope
-    lock_key = algo_name if algo_name else "ALL"
+    if portfolio_id is not None:
+        lock_key = f"P{portfolio_id}"
+    else:
+        lock_key = algo_name if algo_name else "ALL"
     with lock_for_locks:
         if lock_key not in engine_locks:
             engine_locks[lock_key] = threading.Lock()
@@ -158,20 +195,33 @@ def tick_engine(algo_name=None):
         logger.warning(f"Engine tick for {lock_key} is already running. Skipping this concurrent tick request.")
         return
         
-    set_trace_id(f"Tick-{algo_name.replace(' ', '') if algo_name else 'ALL'}-{str(uuid.uuid4())[:6]}")
+    set_trace_id(f"Tick-{lock_key.replace(' ', '')}-{str(uuid.uuid4())[:6]}")
         
     db = SessionLocal()
     try:
         logger.info(f"=== Engine Tick Started for {lock_key} ===")
     
         # 1. Fetch Market Data (Optimization: Only fetch for the specific algo's holdings if algo_name provided)
-        query = db.query(Portfolio).filter(Portfolio.is_deleted == 0)
-        if algo_name:
+        query = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0)
+        if portfolio_id is not None:
+            query = query.filter(Portfolio.id == portfolio_id)
+        elif algo_name:
             query = query.filter(Portfolio.algorithm_name == algo_name)
         active_portfolios = query.all()
         
         if not active_portfolios:
             logger.warning(f"No active portfolios found for {lock_key}.")
+            return
+
+        # Orders-mode algorithms (v15 family) fetch their own data and manage their own lots.
+        legacy = []
+        for port in active_portfolios:
+            if _is_orders_mode(port):
+                run_orders_portfolio(db, port)
+            else:
+                legacy.append(port)
+        active_portfolios = legacy
+        if not active_portfolios:
             return
             
         # Get holdings for these specific portfolios
@@ -241,7 +291,14 @@ def tick_engine(algo_name=None):
                 
             # --- SYNC REAL ACCOUNT BALANCE ---
             execution_type = getattr(portfolio, 'execution_type', 'paper')
-            if execution_type == 'real' and algo_type == 'forex':
+            # Only mirror the MT5 account balance when this is the sole real forex portfolio;
+            # otherwise several portfolios share one account and each keeps its own allocated budget.
+            real_forex_count = db.query(Portfolio).filter(
+                Portfolio.is_deleted == 0, Portfolio.execution_type == 'real', Portfolio.algo_type == 'forex'
+            ).count()
+            if execution_type == 'real' and algo_type == 'forex' and real_forex_count > 1:
+                logger.info(f"  [SYNC] Skipping MT5 balance sync for {current_algo_name}: {real_forex_count} real forex portfolios share the account.")
+            elif execution_type == 'real' and algo_type == 'forex':
                 try:
                     mt5_acc = mt5_service.check_health()
                     if mt5_acc.get("status") == "connected" and mt5_acc.get("balance"):
@@ -280,7 +337,7 @@ def tick_engine(algo_name=None):
                     
                     # Hardcoded defaults for V9 / Spot algorithms (-10% SL, +30% TP)
                     # (Bypass for v5 algorithms so they can manage their own exits)
-                    is_v5 = current_algo_name and "v5" in current_algo_name.lower()
+                    is_v5 = (portfolio.file_name or "").lower().startswith("v5")
                     if not is_v5 and (gain_pct <= -0.10 or gain_pct >= 0.30):
                         reason_msg = f"TAKE PROFIT (+{gain_pct*100:.1f}%)" if gain_pct >= 0.30 else f"STOP LOSS ({gain_pct*100:.1f}%)"
                         logger.info(f"  {reason_msg} triggered for {pos.symbol} at {current_price:.4f}")
@@ -291,12 +348,6 @@ def tick_engine(algo_name=None):
                         db.delete(pos)
                         db.commit()
                         
-                        # TRIGGER AI INSIGHT
-                        if getattr(portfolio, 'is_ai_enabled', 1):
-                            ai_executor.submit(
-                                async_generate_trade_insight_worker, 
-                                trade.id, pos.symbol, "SELL", gain_pct*100, pos.avg_entry_price, current_price, current_algo_name
-                            )
                         
                         positions.remove(pos)
                         if pos.symbol in current_holdings:
@@ -331,12 +382,6 @@ def tick_engine(algo_name=None):
                         db.commit()
                         db.refresh(f_trade)
                         
-                        # TRIGGER AI INSIGHT
-                        if getattr(portfolio, 'is_ai_enabled', 1):
-                            ai_executor.submit(
-                                async_generate_trade_insight_worker, 
-                                f_trade.id, f_pos.symbol, f"CLOSE {f_pos.direction}", profit_pct, f_pos.avg_entry_price, current_price, current_algo_name
-                            )
                             
                         db.delete(f_pos)
                         db.commit()
@@ -400,12 +445,6 @@ def tick_engine(algo_name=None):
                     db.delete(pos)
                     db.commit()
                     
-                    # TRIGGER AI INSIGHT
-                    if getattr(portfolio, 'is_ai_enabled', 1):
-                        ai_executor.submit(
-                            async_generate_trade_insight_worker, 
-                            trade.id, pos.symbol, "SELL", profit_pct, pos.avg_entry_price, current_price, current_algo_name
-                        )
             
             # Futures Closure
             for f_pos in f_positions[:]:
@@ -461,12 +500,6 @@ def tick_engine(algo_name=None):
                         db.commit()
                         db.refresh(f_trade)
                         
-                        # TRIGGER AI INSIGHT
-                        if getattr(portfolio, 'is_ai_enabled', 1):
-                            ai_executor.submit(
-                                async_generate_trade_insight_worker, 
-                                f_trade.id, f_pos.symbol, f"CLOSE {f_pos.direction}", profit_pct, f_pos.avg_entry_price, current_price, current_algo_name
-                            )
                             
                         db.delete(f_pos)
                         db.commit()
@@ -546,9 +579,13 @@ def tick_engine(algo_name=None):
                                     open_positions = mt5_service.get_open_positions()
                                     if isinstance(open_positions, list):
                                         for mp in open_positions:
-                                            # Check that symbol matches AND comment indicates it's from our app
-                                            # We use "Open position" as that's what the engine passes to execute_trade
-                                            if mp.get('symbol') == sym and "Open position" in str(mp.get('comment', '')):
+                                            # Check that symbol matches AND the comment says THIS portfolio opened it.
+                                            # Legacy orders used "Open position"; only trust that when one real forex portfolio exists.
+                                            mp_comment = str(mp.get('comment', ''))
+                                            is_ours = mp_comment == mt5_order_comment(portfolio.id) or \
+                                                      (real_forex_count <= 1 and "Open position" in mp_comment)
+                                            known_tickets = {fp.ticket_id for fp in db.query(FuturesPosition.ticket_id).filter(FuturesPosition.ticket_id.isnot(None)).all()}
+                                            if mp.get('symbol') == sym and is_ours and str(mp.get('ticket')) not in known_tickets:
                                                 already_open = True
                                                 ticket_id = mp.get('ticket')
                                                 if mp.get('price_open'):
@@ -566,7 +603,7 @@ def tick_engine(algo_name=None):
                                     sl_val_api = round(float(raw_sl), 3) if raw_sl not in (None, "", "None", "null") else 0.0
                                     tp_val_api = round(float(raw_tp), 3) if raw_tp not in (None, "", "None", "null") else 0.0
                                     
-                                    res = mt5_service.execute_trade(sym, direction, buy_amount, sl=sl_val_api, tp=tp_val_api, comment="Open position")
+                                    res = mt5_service.execute_trade(sym, direction, buy_amount, sl=sl_val_api, tp=tp_val_api, comment=mt5_order_comment(portfolio.id))
                                     if res.get("status") != "success":
                                         msg = res.get('message', '')
                                         if "closed" in msg.lower():

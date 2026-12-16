@@ -171,6 +171,18 @@ def get_live_prices(limit=50, additional_symbols=None):
             # Fetch missing symbols from MT5 Bridge (Forex/Futures)
             found_symbols = set(p['symbol'] for p in prices)
             missing_symbols = [s for s in additional_symbols if s not in found_symbols]
+
+            # Coins held as Binance futures with no spot pair (new listings, 1000PEPEUSDT, ...): use the futures price.
+            if missing_symbols:
+                try:
+                    fut = requests.get("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=10).json()
+                    fut = {d['symbol']: d for d in fut} if isinstance(fut, list) else {}
+                    for sym in list(missing_symbols):
+                        if sym in fut:
+                            prices.append({"symbol": sym, "price": float(fut[sym]['lastPrice']), "change": float(fut[sym]['priceChangePercent'])})
+                            missing_symbols.remove(sym)
+                except Exception as e:
+                    logger.warning(f"Futures price fallback failed: {e}")
             
             for sym in missing_symbols:
                 try:

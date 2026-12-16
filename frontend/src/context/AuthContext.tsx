@@ -4,18 +4,21 @@ import { useRouter } from 'next/navigation';
 
 interface AuthContextType {
   token: string | null;
+  isReady: boolean; // true once the stored token has been read from localStorage
   login: (token: string) => void;
   logout: () => void;
 }
 
 const AuthContext = createContext<AuthContextType>({
   token: null,
+  isReady: false,
   login: () => {},
   logout: () => {},
 });
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [token, setToken] = useState<string | null>(null);
+  const [isReady, setIsReady] = useState(false);
   const router = useRouter();
 
   useEffect(() => {
@@ -23,6 +26,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     if (storedToken) {
       setToken(storedToken);
     }
+    setIsReady(true);
   }, []);
 
   const login = (newToken: string) => {
@@ -37,7 +41,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ token, login, logout }}>
+    <AuthContext.Provider value={{ token, isReady, login, logout }}>
       {children}
     </AuthContext.Provider>
   );

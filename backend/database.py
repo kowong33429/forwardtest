@@ -33,16 +33,32 @@ else:
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
+class Algorithm(Base):
+    """Algorithm library entry: one strategy file that many portfolios can run."""
+    __tablename__ = "algorithms"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, unique=True, index=True)
+    description = Column(String, nullable=True)
+    file_name = Column(String)
+    algo_type = Column(String, default="crypto")  # "crypto", "stock", "forex"
+    trading_type = Column(String, default="spot")  # "spot" or "future"
+    is_deleted = Column(Integer, default=0)
+    created_at = Column(DateTime, default=get_bkk_time)
+
+    portfolios = relationship("Portfolio", back_populates="algorithm")
+
 class Portfolio(Base):
     __tablename__ = "portfolios"
     id = Column(Integer, primary_key=True, index=True)
-    algorithm_name = Column(String, unique=True, index=True) 
+    # Display name of the portfolio (kept as "algorithm_name" for backward compatibility).
+    algorithm_name = Column(String, index=True)
+    algorithm_id = Column(Integer, ForeignKey("algorithms.id"), nullable=True)
+    is_paused = Column(Integer, default=0)
     description = Column(String, nullable=True) 
     balance_usd = Column(Float, default=10000.0)
     initial_balance = Column(Float, default=10000.0)
     high_water_mark = Column(Float, nullable=True)
     is_hidden = Column(Integer, default=0) 
-    is_ai_enabled = Column(Integer, default=1)
     is_deleted = Column(Integer, default=0)
     file_name = Column(String, nullable=True) 
     trading_type = Column(String, default="spot") # "spot" or "future"
@@ -51,6 +67,7 @@ class Portfolio(Base):
     created_at = Column(DateTime, default=get_bkk_time)
     updated_at = Column(DateTime, default=get_bkk_time, onupdate=get_bkk_time)
     
+    algorithm = relationship("Algorithm", back_populates="portfolios")
     trades = relationship("Trade", back_populates="portfolio")
     positions = relationship("Position", back_populates="portfolio")
     futures_positions = relationship("FuturesPosition", back_populates="portfolio")
@@ -79,7 +96,6 @@ class Trade(Base):
     reason = Column(String, nullable=True) 
     
     portfolio = relationship("Portfolio", back_populates="trades")
-    insight = relationship("AIInsight", back_populates="trade", uselist=False)
 
 class FuturesPosition(Base):
     __tablename__ = "futures_positions"
@@ -100,6 +116,11 @@ class FuturesPosition(Base):
     ticket_id = Column(String, nullable=True) # Exness MT5 ticket ID
     raw_risk_pct = Column(Float, nullable=True)
     entry_atr = Column(Float, nullable=True)
+    # Lot tracking for "orders" mode algorithms (v15 family): several independent lots per symbol.
+    lot_kind = Column(String, nullable=True)   # listing / news / reshort / overlay / hedge
+    book = Column(Integer, nullable=True)       # 1..3 for listing-short books, 0 for overlay / hedge
+    entry_time = Column(DateTime, nullable=True)
+    meta_json = Column(String, nullable=True)   # per-lot exit state (best price, bars held, exchange order ids, ...)
     
     portfolio = relationship("Portfolio", back_populates="futures_positions")
 
@@ -124,29 +145,6 @@ class FuturesTrade(Base):
     ticket_id = Column(String, nullable=True)
     
     portfolio = relationship("Portfolio", back_populates="futures_trades")
-    insight = relationship("FuturesAIInsight", back_populates="trade", uselist=False)
-
-class AIInsight(Base):
-    __tablename__ = "ai_insights"
-    id = Column(Integer, primary_key=True, index=True)
-    trade_id = Column(Integer, ForeignKey("trades.id"))
-    summary = Column(String)
-    macro_context = Column(String)
-    lessons_learned = Column(String)
-    created_at = Column(DateTime, default=get_bkk_time)
-    
-    trade = relationship("Trade", back_populates="insight")
-
-class FuturesAIInsight(Base):
-    __tablename__ = "futures_ai_insights"
-    id = Column(Integer, primary_key=True, index=True)
-    futures_trade_id = Column(Integer, ForeignKey("futures_trades.id"))
-    summary = Column(String)
-    macro_context = Column(String)
-    lessons_learned = Column(String)
-    created_at = Column(DateTime, default=get_bkk_time)
-    
-    trade = relationship("FuturesTrade", back_populates="insight")
 
 class EngineLog(Base):
     __tablename__ = "engine_logs"
@@ -155,13 +153,14 @@ class EngineLog(Base):
     timestamp = Column(DateTime, default=get_bkk_time)
     logs_json = Column(String) 
 
-class DailyOptimizationResult(Base):
-    __tablename__ = "daily_optimization_results"
+class AlgoState(Base):
+    """Small key/value store for algorithms (period capital, already-seen listing news, exchange setup, ...).
+    portfolio_id NULL = shared by all portfolios."""
+    __tablename__ = "algo_state"
     id = Column(Integer, primary_key=True, index=True)
-    portfolio_id = Column(Integer, ForeignKey("portfolios.id"))
-    needs_tuning = Column(Integer, default=0) 
-    analysis = Column(String)
-    suggested_changes = Column(String)
-    timestamp = Column(DateTime, default=get_bkk_time)
+    portfolio_id = Column(Integer, ForeignKey("portfolios.id"), nullable=True, index=True)
+    key = Column(String, index=True)
+    value_json = Column(String)
+    updated_at = Column(DateTime, default=get_bkk_time, onupdate=get_bkk_time)
 
 Base.metadata.create_all(bind=engine)

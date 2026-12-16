@@ -3,7 +3,7 @@ from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import traceback
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 from sqlalchemy import text, inspect
 from typing import List
 import uvicorn
@@ -11,13 +11,14 @@ import uvicorn
 import database, schemas
 from database import SessionLocal, Portfolio
 import engine
-from agents import ai_agent
 from services import mt5_service
 from algorithms import data_fetcher
 from apscheduler.schedulers.background import BackgroundScheduler
 from auth import auth_router, get_current_admin
 from logger_setup import setup_logger, set_trace_id
 import uuid
+import os
+import importlib
 
 logger = setup_logger("FastAPI")
 
@@ -31,8 +32,6 @@ def migrate_db(engine):
         with engine.begin() as conn:
             if 'is_hidden' not in columns:
                 conn.execute(text("ALTER TABLE portfolios ADD COLUMN is_hidden INTEGER DEFAULT 0"))
-            if 'is_ai_enabled' not in columns:
-                conn.execute(text("ALTER TABLE portfolios ADD COLUMN is_ai_enabled INTEGER DEFAULT 1"))
             if 'is_deleted' not in columns:
                 conn.execute(text("ALTER TABLE portfolios ADD COLUMN is_deleted INTEGER DEFAULT 0"))
             if 'file_name' not in columns:
@@ -47,6 +46,10 @@ def migrate_db(engine):
                 conn.execute(text("ALTER TABLE portfolios ADD COLUMN algo_type VARCHAR DEFAULT 'crypto'"))
             if 'high_water_mark' not in columns:
                 conn.execute(text("ALTER TABLE portfolios ADD COLUMN high_water_mark FLOAT"))
+            if 'algorithm_id' not in columns:
+                conn.execute(text("ALTER TABLE portfolios ADD COLUMN algorithm_id INTEGER REFERENCES algorithms(id)"))
+            if 'is_paused' not in columns:
+                conn.execute(text("ALTER TABLE portfolios ADD COLUMN is_paused INTEGER DEFAULT 0"))
                 
             # Migrate futures_positions
             if 'asset_class' not in fp_columns:
@@ -69,6 +72,14 @@ def migrate_db(engine):
                 conn.execute(text("ALTER TABLE futures_positions ADD COLUMN sl FLOAT"))
             if 'tp' not in fp_columns:
                 conn.execute(text("ALTER TABLE futures_positions ADD COLUMN tp FLOAT"))
+            if 'lot_kind' not in fp_columns:
+                conn.execute(text("ALTER TABLE futures_positions ADD COLUMN lot_kind VARCHAR"))
+            if 'book' not in fp_columns:
+                conn.execute(text("ALTER TABLE futures_positions ADD COLUMN book INTEGER"))
+            if 'entry_time' not in fp_columns:
+                conn.execute(text(f"ALTER TABLE futures_positions ADD COLUMN entry_time {'TIMESTAMP' if engine.dialect.name == 'postgresql' else 'DATETIME'}"))
+            if 'meta_json' not in fp_columns:
+                conn.execute(text("ALTER TABLE futures_positions ADD COLUMN meta_json VARCHAR"))
                 
             # Migrate futures_trades
             if 'asset_class' not in ft_columns:
@@ -86,13 +97,30 @@ def migrate_db(engine):
     except Exception as e:
         print("Migration error:", e)
 
+    # Portfolio names no longer need to be unique: many portfolios can run the same algorithm.
+    # Separate transaction so a failure here can't roll back the column migrations above.
+    try:
+        inspector = inspect(engine)
+        with engine.begin() as conn:
+            for idx in inspector.get_indexes('portfolios'):
+                if idx.get('column_names') == ['algorithm_name'] and idx.get('unique'):
+                    conn.execute(text(f"DROP INDEX {idx['name']}"))
+                    conn.execute(text(f"CREATE INDEX {idx['name']} ON portfolios (algorithm_name)"))
+            if engine.dialect.name == 'postgresql':
+                for uc in inspector.get_unique_constraints('portfolios'):
+                    if uc.get('column_names') == ['algorithm_name']:
+                        conn.execute(text(f'ALTER TABLE portfolios DROP CONSTRAINT "{uc["name"]}"'))
+
+    except Exception as e:
+        print("Index migration error:", e)
+
 def run_crypto_ticks():
     print("Scheduler running tick for ALL crypto algorithms...")
     db = SessionLocal()
     try:
-        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.algo_type == 'crypto').all()
+        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'crypto').all()
         for p in portfolios:
-            engine.tick_engine(p.algorithm_name)
+            engine.tick_engine(portfolio_id=p.id)
     except Exception as e:
         print(f"Error in run_crypto_ticks: {e}")
     finally:
@@ -102,9 +130,9 @@ def run_forex_ticks():
     print("Scheduler running tick for ALL forex algorithms...")
     db = SessionLocal()
     try:
-        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.algo_type == 'forex').all()
+        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'forex').all()
         for p in portfolios:
-            engine.tick_engine(p.algorithm_name)
+            engine.tick_engine(portfolio_id=p.id)
     except Exception as e:
         print(f"Error in run_forex_ticks: {e}")
     finally:
@@ -119,7 +147,7 @@ def run_forex_position_monitor():
         
     db = SessionLocal()
     try:
-        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.algo_type == 'forex').all()
+        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'forex').all()
         for p in portfolios:
             engine.monitor_forex_positions(p.id)
     except Exception as e:
@@ -127,15 +155,57 @@ def run_forex_position_monitor():
     finally:
         db.close()
 
-def run_optimization():
-    print("Scheduler running weekly AI optimization...")
-    db = SessionLocal()
+DEFAULT_ALGORITHMS = {
+    "V4.0 Aggressive": {"desc": "A momentum and volatility-based algorithm that aggressively enters top-performing assets during macro bull regimes, and liquidates entirely to USDT during bear regimes.", "file": "v4.py"},
+    "V5.0 Low-Cap Sniper": {"desc": "Targets breakout Low-Cap gems (10M-300M Market Cap) on 4H candles with strict fundamental filters.", "file": "v5.py"},
+    "V5.1 God Mode": {"desc": "An advanced portfolio allocator that dynamically rebalances based on market sentiment and volume anomalies, aiming for steady growth with managed drawdowns.", "file": "v5_1.py"},
+    "V9 Kinetic God": {"desc": "Production Quantitative Scanner using Kinetic Energy Math, Calculus Deceleration, and dynamic Z-scores.", "file": "algo_v9_kinetic_god.py"},
+    "V15 Listing Short": {"desc": "Shorts new Binance futures listings in 3 books (bar 3 / bar 6 / taker-selling), re-shorts and Upbit/OKX/Coinbase listing news; BNB hedge 75%; long overlay (trend, momentum, pump, money flow). Stop +30%, take profit -40%, trail 40%, 21 days. Monthly brake 10/15%, pauses at -30% in a month.", "file": "v15.py", "trading_type": "future"},
+    "SMALL V10": {"desc": "V15 at 2x for small accounts: confident signals up to x4, max 3x per book, weekly sizing, brake 35/50%, 28-day hold, liquidity cap, scales down above $20k and $100k. Very volatile (research: a -50% month is normal).", "file": "small_v10.py", "trading_type": "future"},
+    "V43 Whipsaw Killer": {"desc": "The ultimate Gold Future AI using HMM and Kalman Filter with CHOP indicator to avoid fractal consolidations. Supports Exness MT5 Cent account.", "file": "v43.py", "algo_type": "forex", "trading_type": "future"},
+}
+
+ALGORITHMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "algorithms")
+NON_STRATEGY_FILES = {"backtester.py", "data_fetcher.py", "__init__.py", "v15_core.py"}
+
+def seed_algorithm_library(db: Session):
+    """Upsert the built-in algorithms into the library and link existing portfolios to them."""
+    for name, data in DEFAULT_ALGORITHMS.items():
+        algo = db.query(database.Algorithm).filter(database.Algorithm.name == name).first()
+        if not algo:
+            algo = database.Algorithm(name=name)
+            db.add(algo)
+        algo.description = data["desc"]
+        algo.file_name = data["file"]
+        algo.algo_type = data.get("algo_type", "crypto")
+        algo.trading_type = data.get("trading_type", "spot")
+    db.flush()
+
+    # Existing portfolios (created before the library existed) -> link by file name,
+    # registering any unknown file (e.g. AI-generated ones) as its own library entry.
+    for port in db.query(Portfolio).filter(Portfolio.algorithm_id.is_(None), Portfolio.file_name.isnot(None)).all():
+        algo = db.query(database.Algorithm).filter(database.Algorithm.file_name == port.file_name).first()
+        if not algo:
+            algo = database.Algorithm(
+                name=port.algorithm_name, description=port.description, file_name=port.file_name,
+                algo_type=port.algo_type or "crypto", trading_type=port.trading_type or "spot",
+            )
+            db.add(algo)
+            db.flush()
+        port.algorithm_id = algo.id
+    db.commit()
+
+def validate_algorithm_file(file_name: str):
+    if not file_name.endswith(".py") or os.path.basename(file_name) != file_name or file_name in NON_STRATEGY_FILES:
+        raise HTTPException(status_code=400, detail="Invalid algorithm file name")
+    if not os.path.isfile(os.path.join(ALGORITHMS_DIR, file_name)):
+        raise HTTPException(status_code=400, detail=f"File algorithms/{file_name} not found")
     try:
-        portfolios = db.query(Portfolio).all()
-        for p in portfolios:
-            ai_agent.run_weekly_optimizer(p.id)
-    finally:
-        db.close()
+        module = importlib.import_module(f"algorithms.{file_name[:-3]}")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Cannot import {file_name}: {e}")
+    if not hasattr(module, "get_target_allocations") and getattr(module, "MODE", None) != "orders":
+        raise HTTPException(status_code=400, detail=f"{file_name} has no get_target_allocations()")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -143,49 +213,19 @@ async def lifespan(app: FastAPI):
     # Initialize DB schema
     migrate_db(database.engine)
     
-    # Initialize default portfolios
+    # Initialize the algorithm library (portfolios are created by the user from the UI)
     db = SessionLocal()
     try:
-        algos = {
-            "V4.0 Aggressive": {"desc": "A momentum and volatility-based algorithm that aggressively enters top-performing assets during macro bull regimes, and liquidates entirely to USDT during bear regimes.", "file": "v4.py", "exec": "paper"},
-            "V5.0 Low-Cap Sniper": {"desc": "Targets breakout Low-Cap gems (10M-300M Market Cap) on 4H candles with strict fundamental filters.", "file": "v5.py", "exec": "paper"},
-            "V5.1 God Mode": {"desc": "An advanced portfolio allocator that dynamically rebalances based on market sentiment and volume anomalies, aiming for steady growth with managed drawdowns.", "file": "v5_1.py", "exec": "paper"},
-            "V9 Kinetic God": {"desc": "Production Quantitative Scanner using Kinetic Energy Math, Calculus Deceleration, and dynamic Z-scores.", "file": "algo_v9_kinetic_god.py", "exec": "paper"},
-            "V43 Whipsaw Killer": {"desc": "The ultimate Gold Future AI using HMM and Kalman Filter with CHOP indicator to avoid fractal consolidations. Supports Exness MT5 Cent account.", "file": "v43.py", "exec": "real", "algo_type": "forex", "trading_type": "future"}
-        }
-        for name, data in algos.items():
-            port = db.query(database.Portfolio).filter(database.Portfolio.algorithm_name == name).first()
-            if not port:
-                port = database.Portfolio(
-                    algorithm_name=name, 
-                    balance_usd=10000.0, 
-                    initial_balance=10000.0, 
-                    description=data["desc"], 
-                    file_name=data["file"], 
-                    execution_type=data["exec"],
-                    algo_type=data.get("algo_type", "crypto"),
-                    trading_type=data.get("trading_type", "spot")
-                )
-                db.add(port)
-            else:
-                port.description = data["desc"]
-                if "file" in data:
-                    port.file_name = data["file"]
-                if "exec" in data:
-                    port.execution_type = data["exec"]
-                if "algo_type" in data:
-                    port.algo_type = data["algo_type"]
-                if "trading_type" in data:
-                    port.trading_type = data["trading_type"]
-        db.commit()
+        seed_algorithm_library(db)
     except Exception as e:
-        print(f"Error initializing portfolios: {e}")
+        print(f"Error initializing algorithm library: {e}")
+        db.rollback()
     finally:
         db.close()
 
     scheduler = BackgroundScheduler()
     # Dynamic schedulers based on algo_type
-    scheduler.add_job(run_crypto_ticks, 'cron', hour='0,4,8,12,16,20', minute=0, timezone='UTC')
+    scheduler.add_job(run_crypto_ticks, 'cron', hour='0,4,8,12,16,20', minute=0, second=20, timezone='UTC', misfire_grace_time=600)  # 20s after the 4h close so Binance has the bar
     # รันทุกวัน 18:30 New York (America/New_York จัดการ DST อัตโนมัติ)
     # - ฤดูร้อน (EDT, UTC-4): 18:30 EDT = 05:30 ไทย (ตลาดเปิดแล้ว 30 นาที)
     # - ฤดูหนาว (EST, UTC-5): 18:30 EST = 06:30 ไทย (ตลาดเปิดแล้ว 30 นาที)
@@ -194,8 +234,6 @@ async def lifespan(app: FastAPI):
     # Forex Hourly: ทุก 1 ชม. (Trailing Stop + Emergency Exit)
     scheduler.add_job(run_forex_position_monitor, 'cron', minute=15, timezone='America/New_York')
     
-    # Run weekly on Sunday at 23:59 USA Time (America/New_York)
-    scheduler.add_job(run_optimization, 'cron', day_of_week='sun', hour=23, minute=59, timezone='America/New_York')
     scheduler.start()
     print("Background scheduler started.")
     yield
@@ -239,10 +277,109 @@ def get_db():
     finally:
         db.close()
 
+# ---------------- Algorithm library ----------------
+
+@app.get("/algorithms", response_model=List[schemas.AlgorithmResponse])
+def read_algorithms(db: Session = Depends(get_db)):
+    algos = db.query(database.Algorithm).filter(database.Algorithm.is_deleted == 0).order_by(database.Algorithm.id).all()
+    result = []
+    for a in algos:
+        item = schemas.AlgorithmResponse.model_validate(a)
+        item.portfolio_count = sum(1 for p in a.portfolios if not p.is_deleted)
+        result.append(item)
+    return result
+
+@app.get("/algorithms/files")
+def list_algorithm_files(admin: str = Depends(get_current_admin)):
+    """Strategy files in backend/algorithms that can be registered in the library."""
+    files = sorted(f for f in os.listdir(ALGORITHMS_DIR) if f.endswith(".py") and f not in NON_STRATEGY_FILES)
+    return {"files": files}
+
+@app.post("/algorithms", response_model=schemas.AlgorithmResponse)
+def create_algorithm(req: schemas.AlgorithmCreate, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required")
+    if db.query(database.Algorithm).filter(database.Algorithm.name == name, database.Algorithm.is_deleted == 0).first():
+        raise HTTPException(status_code=400, detail="An algorithm with this name already exists")
+    if req.algo_type not in ("crypto", "forex", "stock"):
+        raise HTTPException(status_code=400, detail="algo_type must be crypto, forex or stock")
+    if req.trading_type not in ("spot", "future"):
+        raise HTTPException(status_code=400, detail="trading_type must be spot or future")
+    validate_algorithm_file(req.file_name)
+    algo = database.Algorithm(name=name, description=req.description, file_name=req.file_name,
+                              algo_type=req.algo_type, trading_type=req.trading_type)
+    db.add(algo)
+    db.commit()
+    db.refresh(algo)
+    return algo
+
+@app.delete("/algorithms/{algorithm_id}")
+def delete_algorithm(algorithm_id: int, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
+    algo = db.query(database.Algorithm).filter(database.Algorithm.id == algorithm_id).first()
+    if not algo:
+        raise HTTPException(status_code=404, detail="Not found")
+    if any(not p.is_deleted for p in algo.portfolios):
+        raise HTTPException(status_code=400, detail="Delete the portfolios using this algorithm first")
+    algo.is_deleted = 1
+    db.commit()
+    return {"status": "success"}
+
+# ---------------- Portfolios ----------------
+
 @app.get("/portfolios", response_model=List[schemas.PortfolioResponse])
 def read_portfolios(db: Session = Depends(get_db)):
     portfolios = db.query(database.Portfolio).filter(database.Portfolio.is_deleted == 0).all()
     return portfolios
+
+@app.post("/portfolios", response_model=schemas.PortfolioResponse)
+def create_portfolio(req: schemas.PortfolioCreate, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
+    algo = db.query(database.Algorithm).filter(database.Algorithm.id == req.algorithm_id, database.Algorithm.is_deleted == 0).first()
+    if not algo:
+        raise HTTPException(status_code=404, detail="Algorithm not found")
+    if req.execution_type not in ("paper", "real"):
+        raise HTTPException(status_code=400, detail="execution_type must be paper or real")
+    if req.execution_type == "real" and algo.algo_type not in ("crypto", "forex"):
+        raise HTTPException(status_code=400, detail=f"Real trading is not supported for {algo.algo_type} algorithms")
+    if req.initial_balance <= 0:
+        raise HTTPException(status_code=400, detail="Initial balance must be greater than 0")
+
+    name = (req.name or "").strip()
+    if not name:
+        count = db.query(database.Portfolio).filter(database.Portfolio.algorithm_id == algo.id).count()
+        name = f"{algo.name} - {req.execution_type.upper()} #{count + 1}"
+
+    port = database.Portfolio(
+        algorithm_name=name,
+        algorithm_id=algo.id,
+        description=req.description or algo.description,
+        file_name=algo.file_name,
+        algo_type=algo.algo_type,
+        trading_type=algo.trading_type,
+        execution_type=req.execution_type,
+        balance_usd=req.initial_balance,
+        initial_balance=req.initial_balance,
+        high_water_mark=req.initial_balance,
+        is_paused=0,
+    )
+    db.add(port)
+    db.commit()
+    db.refresh(port)
+    return port
+
+@app.post("/portfolios/{portfolio_id}/toggle_pause")
+def toggle_pause(portfolio_id: int, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
+    port = db.query(database.Portfolio).filter(database.Portfolio.id == portfolio_id).first()
+    if not port:
+        raise HTTPException(status_code=404, detail="Not found")
+    port.is_paused = 0 if port.is_paused else 1
+    db.commit()
+    return {"status": "success", "is_paused": bool(port.is_paused)}
+
+@app.post("/portfolios/{portfolio_id}/tick")
+def tick_portfolio(portfolio_id: int, admin: str = Depends(get_current_admin)):
+    engine.tick_engine(portfolio_id=portfolio_id)
+    return {"status": "success", "message": f"Engine tick triggered for portfolio {portfolio_id}"}
 
 @app.get("/portfolios/{portfolio_id}", response_model=schemas.PortfolioResponse)
 def read_portfolio(portfolio_id: int, db: Session = Depends(get_db)):
@@ -260,15 +397,6 @@ def toggle_hide(portfolio_id: int, db: Session = Depends(get_db), admin: str = D
     db.commit()
     return {"status": "success", "is_hidden": bool(port.is_hidden)}
 
-@app.post("/portfolios/{portfolio_id}/toggle_ai")
-def toggle_ai(portfolio_id: int, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
-    port = db.query(database.Portfolio).filter(database.Portfolio.id == portfolio_id).first()
-    if not port:
-        raise HTTPException(status_code=404, detail="Not found")
-    port.is_ai_enabled = 1 if not port.is_ai_enabled else 0
-    db.commit()
-    return {"status": "success", "is_ai_enabled": bool(port.is_ai_enabled)}
-
 @app.delete("/portfolios/{portfolio_id}")
 def delete_portfolio(portfolio_id: int, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
     port = db.query(database.Portfolio).filter(database.Portfolio.id == portfolio_id).first()
@@ -281,7 +409,7 @@ def delete_portfolio(portfolio_id: int, db: Session = Depends(get_db), admin: st
 @app.get("/trades/{portfolio_id}", response_model=schemas.PaginatedTradeResponse)
 def read_trades(portfolio_id: int, page: int = 1, limit: int = 10, search: str = None, db: Session = Depends(get_db)):
     offset = (page - 1) * limit
-    query = db.query(database.Trade).options(joinedload(database.Trade.insight)).filter(database.Trade.portfolio_id == portfolio_id)
+    query = db.query(database.Trade).filter(database.Trade.portfolio_id == portfolio_id)
     if search:
         query = query.filter(database.Trade.symbol.ilike(f"%{search}%"))
     
@@ -300,7 +428,7 @@ def read_trades(portfolio_id: int, page: int = 1, limit: int = 10, search: str =
 @app.get("/futures_trades/{portfolio_id}", response_model=schemas.PaginatedFuturesTradeResponse)
 def read_futures_trades(portfolio_id: int, page: int = 1, limit: int = 10, search: str = None, db: Session = Depends(get_db)):
     offset = (page - 1) * limit
-    query = db.query(database.FuturesTrade).options(joinedload(database.FuturesTrade.insight)).filter(database.FuturesTrade.portfolio_id == portfolio_id)
+    query = db.query(database.FuturesTrade).filter(database.FuturesTrade.portfolio_id == portfolio_id)
     if search:
         query = query.filter(database.FuturesTrade.symbol.ilike(f"%{search}%"))
     
@@ -322,14 +450,6 @@ def force_tick(admin: str = Depends(get_current_admin)):
 
     engine.tick_engine()
     return {"status": "success", "message": "Engine tick triggered"}
-
-@app.post("/engine/optimize_now")
-def force_optimize(db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
-
-    portfolios = db.query(database.Portfolio).all()
-    for p in portfolios:
-        ai_agent.run_weekly_optimizer(p.id)
-    return {"status": "success", "message": "Optimization triggered in background for all portfolios"}
 
 @app.get("/market/prices")
 def get_prices(db: Session = Depends(get_db)):
@@ -357,11 +477,6 @@ def mt5_health_check(admin: str = Depends(get_current_admin)):
 def get_engine_logs(portfolio_id: int, db: Session = Depends(get_db)):
     logs = db.query(database.EngineLog).filter(database.EngineLog.portfolio_id == portfolio_id).order_by(database.EngineLog.timestamp.desc()).limit(20).all()
     return logs
-
-@app.get("/optimization/{portfolio_id}", response_model=List[schemas.DailyOptimizationResultResponse])
-def get_optimization_results(portfolio_id: int, db: Session = Depends(get_db)):
-    results = db.query(database.DailyOptimizationResult).filter(database.DailyOptimizationResult.portfolio_id == portfolio_id).order_by(database.DailyOptimizationResult.timestamp.desc()).limit(10).all()
-    return results
 
 # Entry point for running the server
 if __name__ == "__main__":

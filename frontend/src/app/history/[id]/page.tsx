@@ -165,38 +165,6 @@ export default function HistoryPage() {
                       <tr className="expanded-row">
                         <td colSpan={8} style={{padding: '1.5rem', background: 'rgba(0,0,0,0.2)'}}>
                           
-                          {/* AI Insights Section */}
-                          {trade.insight && (
-                            <div className="mb-6 p-4 sm:p-5 rounded-xl bg-gradient-to-r from-indigo-900/40 to-purple-900/40 border border-indigo-500/30 shadow-lg shadow-indigo-500/10 backdrop-blur-md">
-                              <div className="flex items-center gap-2 mb-4 border-b border-indigo-500/20 pb-3">
-                                <span className="text-2xl">✨</span>
-                                <h4 className="m-0 text-xl font-bold bg-gradient-to-r from-indigo-400 to-purple-400 bg-clip-text text-transparent">Advanced Analysis</h4>
-                              </div>
-                              
-                              <div className="space-y-4">
-                                <div className="bg-black/20 rounded-lg p-4 border border-white/5">
-                                  <div className="flex items-center gap-2 text-indigo-300 font-semibold mb-2">
-                                    <span>📊</span> <span>Trade Summary</span>
-                                  </div>
-                                  <p className="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap m-0">{trade.insight.summary}</p>
-                                </div>
-
-                                <div className="bg-black/20 rounded-lg p-4 border border-white/5">
-                                  <div className="flex items-center gap-2 text-purple-300 font-semibold mb-2">
-                                    <span>🌍</span> <span>Macro Context</span>
-                                  </div>
-                                  <p className="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap m-0">{trade.insight.macro_context}</p>
-                                </div>
-
-                                <div className="bg-black/20 rounded-lg p-4 border border-white/5">
-                                  <div className="flex items-center gap-2 text-pink-300 font-semibold mb-2">
-                                    <span>💡</span> <span>Lessons Learned</span>
-                                  </div>
-                                  <p className="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap m-0">{trade.insight.lessons_learned}</p>
-                                </div>
-                              </div>
-                            </div>
-                          )}
 
                           {/* Deep Decision Logic */}
                           {reasonData ? (

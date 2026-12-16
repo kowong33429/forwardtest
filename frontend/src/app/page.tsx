@@ -5,54 +5,6 @@ import { useRouter } from 'next/navigation';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { useAuth } from '@/context/AuthContext';
 
-const DEMO_PORTFOLIOS = [
-  {
-    id: 991,
-    algorithm_name: "V4.0 Aggressive",
-    balance_usd: 10000.0,
-    positions: [
-      { id: 1, symbol: "BTCUSDT", amount: 0.1500, avg_entry_price: 64000.0 },
-      { id: 2, symbol: "ETHUSDT", amount: 2.5000, avg_entry_price: 3400.0 }
-    ],
-    trades: [
-      {
-        id: 1,
-        symbol: "SOLUSDT",
-        action: "SELL",
-        amount: 20.0,
-        price: 145.5,
-        profit_pct: 7.77,
-        timestamp: new Date().toISOString(),
-        insight: {
-          summary: "SOL experienced a strong breakout following network upgrade news. Taking partial profits.",
-          macro_context: "Broader crypto market is bullish. Fed rate pause provided tailwinds.",
-          lessons_learned: "Holding winners longer works in trending markets, but taking 7% profit is a safe play."
-        }
-      }
-    ]
-  },
-  {
-    id: 992,
-    algorithm_name: "V5.1 God Mode",
-    balance_usd: 10000.0,
-    positions: [
-      { id: 3, symbol: "SOLUSDT", amount: 50.0000, avg_entry_price: 135.0 }
-    ],
-    trades: [
-      {
-        id: 2,
-        symbol: "BTCUSDT",
-        action: "BUY",
-        amount: 0.05,
-        price: 65000.0,
-        profit_pct: null,
-        timestamp: new Date().toISOString(),
-        insight: null
-      }
-    ]
-  }
-];
-
 export default function Home() {
   const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -162,13 +114,15 @@ export default function Home() {
     if (!positions) return [];
     const grouped: Record<string, any> = {};
     positions.forEach(pos => {
-      if (!grouped[pos.symbol]) {
-        grouped[pos.symbol] = { ...pos };
+      // One row per coin and side: a coin can be held short (listing short) and long (overlay) at the same time.
+      const key = `${pos.symbol}|${pos.direction || 'SPOT'}`;
+      if (!grouped[key]) {
+        grouped[key] = { ...pos };
       } else {
-        const totalAmount = grouped[pos.symbol].amount + pos.amount;
-        const avgPrice = ((grouped[pos.symbol].amount * grouped[pos.symbol].avg_entry_price) + (pos.amount * pos.avg_entry_price)) / totalAmount;
-        grouped[pos.symbol].amount = totalAmount;
-        grouped[pos.symbol].avg_entry_price = avgPrice;
+        const totalAmount = grouped[key].amount + pos.amount;
+        const avgPrice = ((grouped[key].amount * grouped[key].avg_entry_price) + (pos.amount * pos.avg_entry_price)) / totalAmount;
+        grouped[key].amount = totalAmount;
+        grouped[key].avg_entry_price = avgPrice;
       }
     });
     return Object.values(grouped);
@@ -226,7 +180,7 @@ export default function Home() {
                 }
               }}
             >
-              ⚙️ Manage Algorithms
+              ⚙️ Algorithms & Portfolios
             </button>
           </div>
         </div>
@@ -240,7 +194,16 @@ export default function Home() {
           ) : (
             displayPortfolios.map(port => (
               <div className="card" key={port.id}>
-                <h2>{port.algorithm_name}</h2>
+                <h2>
+                  {port.algorithm_name}{' '}
+                  <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', verticalAlign: 'middle', background: port.execution_type === 'real' ? 'rgba(239,68,68,0.2)' : 'rgba(59,130,246,0.2)', color: port.execution_type === 'real' ? 'var(--danger)' : 'var(--accent)' }}>
+                    {port.execution_type === 'real' ? 'REAL' : 'PAPER'}
+                  </span>
+                  {port.is_paused ? <span style={{ fontSize: '0.7rem', marginLeft: '6px', color: 'var(--text-muted)', verticalAlign: 'middle' }}>⏸ PAUSED</span> : null}
+                </h2>
+                {port.algorithm && port.algorithm.name !== port.algorithm_name && (
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginBottom: '0.5rem' }}>🧠 Algorithm: {port.algorithm.name}</div>
+                )}
                 {port.description && (
                   <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem', fontStyle: 'italic' }}>
                     {port.description}
@@ -326,7 +289,7 @@ export default function Home() {
                           const pnlSign = pnlUsd >= 0 ? '+' : '';
 
                           return (
-                            <tr key={pos.symbol}>
+                            <tr key={`${pos.symbol}|${pos.direction || "SPOT"}`}>
                               <td style={{fontWeight: '600'}}>{pos.symbol} {pos.direction ? <span style={{color: pos.direction === 'LONG' ? 'var(--success)' : 'var(--danger)', fontSize: '0.8rem'}}>({pos.direction})</span> : ''}</td>
                               <td>{pos.amount.toFixed(2)}</td>
                               <td>${pos.avg_entry_price.toFixed(4)}</td>
@@ -347,12 +310,7 @@ export default function Home() {
                 <div style={{marginTop: '2rem', display: 'flex', flexDirection: 'column', gap: '1rem'}}>
                   <Link href={`/history/${port.id}`} passHref>
                     <button className="btn" style={{width: '100%', background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', padding: '1rem'}}>
-                      View Full Trading History & Advanced Insights ➔
-                    </button>
-                  </Link>
-                  <Link href={`/strategy-reports/${port.id}`} passHref>
-                    <button className="btn" style={{width: '100%', background: 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)', padding: '1rem'}}>
-                      View Strategy Reports (Weekly Optimizer) ➔
+                      View Full Trading History ➔
                     </button>
                   </Link>
                 </div>
