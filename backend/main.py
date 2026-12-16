@@ -162,6 +162,7 @@ DEFAULT_ALGORITHMS = {
     "V9 Kinetic God": {"desc": "Production Quantitative Scanner using Kinetic Energy Math, Calculus Deceleration, and dynamic Z-scores.", "file": "algo_v9_kinetic_god.py"},
     "V15 Listing Short": {"desc": "Shorts new Binance futures listings in 3 books (bar 3 / bar 6 / taker-selling), re-shorts and Upbit/OKX/Coinbase listing news; BNB hedge 75%; long overlay (trend, momentum, pump, money flow). Stop +30%, take profit -40%, trail 40%, 21 days. Monthly brake 10/15%, pauses at -30% in a month.", "file": "v15.py", "trading_type": "future"},
     "SMALL V10": {"desc": "V15 at 2x for small accounts: confident signals up to x4, max 3x per book, weekly sizing, brake 35/50%, 28-day hold, liquidity cap, scales down above $20k and $100k. Very volatile (research: a -50% month is normal).", "file": "small_v10.py", "trading_type": "future"},
+    "ML Predict Entry Point": {"desc": "Pooled XGBoost model scoring P(+100%/30d rally starts here) per coin from strict n-1 features (scale-free TA + publication-lagged macro + Fear&Greed). Allocates to the top probabilities above the model's trained threshold.", "file": "ml_predict_entry.py"},
     "V43 Whipsaw Killer": {"desc": "The ultimate Gold Future AI using HMM and Kalman Filter with CHOP indicator to avoid fractal consolidations. Supports Exness MT5 Cent account.", "file": "v43.py", "algo_type": "forex", "trading_type": "future"},
 }
 

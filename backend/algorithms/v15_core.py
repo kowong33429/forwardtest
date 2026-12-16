@@ -325,9 +325,12 @@ def snapshot(db, symbols=None, log=print):
             ev.append(dict(e, sym=sym))
         adv = (P["qvol"].rolling(18, min_periods=1).mean() * 6).loc[t]
         lvol = np.log(P["qvol"].iloc[-6:].sum(min_count=1) + 1)
-        data = dict(bar=t, ok=bool(ok), close=P["close"].loc[t].dropna().to_dict(), W=W[W.abs() > 1e-9].to_dict(),
-                    F=F[F.abs() > 1e-9].to_dict(), sig=sig, news=ev, adv=adv.to_dict(), lvol=lvol.to_dict(), onb=onb,
+        close_t = {sym: float(df["close"].iloc[-1]) for sym, df in market.STORE.data.items() if sym in P["close"].columns and len(df) and df.index[-1] == t}
+        data = dict(bar=t, ok=bool(ok), close=close_t, W={k: float(v) for k, v in W[W.abs() > 1e-9].items()},
+                    F={k: float(v) for k, v in F[F.abs() > 1e-9].items()}, sig=sig, news=ev, adv={k: float(v) for k, v in adv.items()}, lvol={k: float(v) for k, v in lvol.items()}, onb=onb,
                     bars={s: market.STORE.data[s] for s in syms if s in market.STORE.data}, base={s: perps[s]["base"] for s in perps})
+        del P
+        import gc; gc.collect()
         if symbols is None:
             _SIG.update(bar=expect, data=data)
         log(f"[SIGNALS] bar {t} ok={ok} | listing e3 {sig['e3']} e6 {sig['e6']} flow {sig['flow']} re-short {sig['reshort']} "

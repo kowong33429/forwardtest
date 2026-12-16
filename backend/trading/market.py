@@ -158,7 +158,8 @@ class KlineStore:
             return {c: pd.DataFrame() for c in COLS}
         idx = pd.DatetimeIndex(sorted(set().union(*[f.index for f in frames.values()])))
         idx = pd.date_range(idx[0], idx[-1], freq="4h")
-        return {c: pd.DataFrame({s: f[c] for s, f in frames.items()}).reindex(idx) for c in COLS}
+        # float32 halves memory (Render has 512 MB); ~7 significant digits is plenty for signals
+        return {c: pd.DataFrame({s: f[c] for s, f in frames.items()}).reindex(idx).astype("float32") for c in COLS}
 
 
 STORE = KlineStore()
