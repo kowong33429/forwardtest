@@ -28,6 +28,8 @@ class FuturesTradeBase(BaseModel):
     profit_usd: Optional[float] = None
     reason: Optional[str] = None
     ticket_id: Optional[str] = None
+    commission: Optional[float] = None
+    net_profit_usd: Optional[float] = None
 
 class FuturesTradeResponse(FuturesTradeBase):
     id: int
@@ -56,6 +58,10 @@ class FuturesPositionResponse(BaseModel):
     tp: Optional[float] = None
     leverage: Optional[float] = 1.0
     ticket_id: Optional[str] = None
+    # orders-mode lots (V15 family)
+    lot_kind: Optional[str] = None
+    book: Optional[int] = None
+    entry_time: Optional[datetime] = None
     
     class Config:
         from_attributes = True

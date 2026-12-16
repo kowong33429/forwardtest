@@ -113,7 +113,8 @@ export default function HistoryPage() {
                 <th>Exec. Price</th>
                 <th>Amount</th>
                 <th>Total (USDT)</th>
-                <th>STOP LOSS</th>
+                <th>SL / TP</th>
+                <th>Fee</th>
                 <th>Realized PnL</th>
               </tr>
             </thead>
@@ -121,7 +122,10 @@ export default function HistoryPage() {
               {(portfolio.trades || [])
                 .map((trade: any) => {
                 const isExpanded = !!expandedRows[`${trade.id}`];
-                const reasonData = trade.reason ? (() => { try { return JSON.parse(trade.reason); } catch(e) { return null; } })() : null;
+                const parsed = trade.reason ? (() => { try { return JSON.parse(trade.reason); } catch(e) { return null; } })() : null;
+                // Plain-text reasons (older trades) still get a details panel
+                const reasonData = parsed && typeof parsed === 'object' ? parsed : (trade.reason ? { reason: trade.reason } : null);
+                const fmtNum = (x: number) => (Math.abs(x) < 1 ? x.toPrecision(4) : x.toFixed(4));
                 const totalUsdt = trade.amount * trade.price;
                 const isFutures = !!trade.direction;
                 const displayAction = isFutures ? `${trade.action} ${trade.direction}` : trade.action;
@@ -140,9 +144,15 @@ export default function HistoryPage() {
                   
                   const pnlColor = profit_usd >= 0 ? 'var(--success)' : 'var(--danger)';
                   const sign = profit_usd >= 0 ? '+' : '';
+                  const net = trade.net_profit_usd;
                   pnlDisplay = (
                     <span style={{color: pnlColor, fontWeight: 'bold'}}>
                       {sign}${profit_usd.toFixed(2)} ({sign}{trade.profit_pct.toFixed(2)}%)
+                      {net !== null && net !== undefined && (
+                        <div style={{fontSize: '0.75rem', fontWeight: 400, color: net >= 0 ? 'var(--success)' : 'var(--danger)'}}>
+                          net after fees {net >= 0 ? '+' : ''}${net.toFixed(2)}
+                        </div>
+                      )}
                     </span>
                   );
                 }
@@ -153,17 +163,26 @@ export default function HistoryPage() {
                       <td>{formatTime(trade.timestamp)}</td>
                       <td style={{fontWeight: 'bold'}}>{trade.symbol}</td>
                       <td style={{color: actionColor, fontWeight: 'bold'}}>{displayAction}</td>
-                      <td>${trade.price.toFixed(4)}</td>
-                      <td>{trade.amount.toFixed(4)}</td>
+                      <td>${fmtNum(trade.price)}</td>
+                      <td>{fmtNum(trade.amount)}</td>
                       <td>${totalUsdt.toFixed(2)}</td>
-                      <td style={{color: 'var(--danger)', fontWeight: 'bold'}}>
-                        {reasonData?.stop_loss_price ? `$${reasonData.stop_loss_price.toFixed(4)}(-$${(reasonData.est_loss_usd || 0).toFixed(2)})` : '-'}
+                      <td style={{fontSize: '0.85rem', whiteSpace: 'nowrap'}}>
+                        {reasonData?.stop_loss_price ? (
+                          <div style={{color: 'var(--danger)', fontWeight: 'bold'}}>SL {fmtNum(reasonData.stop_loss_price)} (-${(reasonData.est_loss_usd || 0).toFixed(2)})</div>
+                        ) : null}
+                        {reasonData?.take_profit_price ? (
+                          <div style={{color: 'var(--success)', fontWeight: 'bold'}}>TP {fmtNum(reasonData.take_profit_price)}</div>
+                        ) : null}
+                        {!reasonData?.stop_loss_price && !reasonData?.take_profit_price ? <span style={{color: 'var(--text-muted)'}}>-</span> : null}
+                      </td>
+                      <td style={{fontSize: '0.85rem'}}>
+                        {trade.commission ? `$${trade.commission.toFixed(2)}` : <span style={{color: 'var(--text-muted)'}}>-</span>}
                       </td>
                       <td>{pnlDisplay}</td>
                     </tr>
                     {isExpanded && (
                       <tr className="expanded-row">
-                        <td colSpan={8} style={{padding: '1.5rem', background: 'rgba(0,0,0,0.2)'}}>
+                        <td colSpan={9} style={{padding: '1.5rem', background: 'rgba(0,0,0,0.2)'}}>
                           
 
                           {/* Deep Decision Logic */}

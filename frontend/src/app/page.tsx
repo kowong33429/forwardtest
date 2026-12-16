@@ -116,12 +116,16 @@ export default function Home() {
     return total;
   };
 
+  // Small coin prices / amounts keep 4 significant digits instead of rounding to 0.0000
+  const fmtNum = (x: number) => (Math.abs(x) < 1 ? x.toPrecision(4) : x.toFixed(4));
+
   const groupPositions = (positions: any[]) => {
     if (!positions) return [];
     const grouped: Record<string, any> = {};
     positions.forEach(pos => {
       // One row per coin and side: a coin can be held short (listing short) and long (overlay) at the same time.
-      const key = `${pos.symbol}|${pos.direction || 'SPOT'}`;
+      // V15-family lots are never merged: each has its own SL / TP and type.
+      const key = pos.lot_kind ? `lot-${pos.id}` : `${pos.symbol}|${pos.direction || 'SPOT'}`;
       if (!grouped[key]) {
         grouped[key] = { ...pos };
       } else {
@@ -271,6 +275,7 @@ export default function Home() {
                           <th>Avg Price</th>
                           <th>Initial Cost</th>
                           <th>Current Value</th>
+                          <th>SL / TP</th>
                           <th>PnL</th>
                         </tr>
                       </thead>
@@ -295,12 +300,27 @@ export default function Home() {
                           const pnlSign = pnlUsd >= 0 ? '+' : '';
 
                           return (
-                            <tr key={`${pos.symbol}|${pos.direction || "SPOT"}`}>
-                              <td style={{fontWeight: '600'}}>{pos.symbol} {pos.direction ? <span style={{color: pos.direction === 'LONG' ? 'var(--success)' : 'var(--danger)', fontSize: '0.8rem'}}>({pos.direction})</span> : ''}</td>
-                              <td>{pos.amount.toFixed(2)}</td>
-                              <td>${pos.avg_entry_price.toFixed(4)}</td>
-                              <td>{isFutures ? '-' : `$${initialCost.toFixed(2)} USDT`}</td>
-                              <td>{isFutures ? '-' : `$${currentValue.toFixed(2)} USDT`}</td>
+                            <tr key={pos.lot_kind ? `lot-${pos.id}` : `${pos.symbol}|${pos.direction || "SPOT"}`}>
+                              <td style={{fontWeight: '600'}}>
+                                {pos.symbol} {pos.direction ? <span style={{color: pos.direction === 'LONG' ? 'var(--success)' : 'var(--danger)', fontSize: '0.8rem'}}>({pos.direction})</span> : ''}
+                                {pos.lot_kind && (
+                                  <div style={{color: 'var(--text-muted)', fontSize: '0.7rem', fontWeight: 400}}>
+                                    {pos.lot_kind}{pos.book ? ` · book ${pos.book}` : ''}{pos.entry_time ? ` · ${Math.max(0, (Date.now() - new Date(pos.entry_time + '+07:00').getTime()) / 86400000).toFixed(1)}d` : ''}
+                                  </div>
+                                )}
+                              </td>
+                              <td>{fmtNum(pos.amount)}</td>
+                              <td>${fmtNum(pos.avg_entry_price)}</td>
+                              <td>{isFutures ? (pos.lot_kind ? `$${initialCost.toFixed(2)}` : '-') : `$${initialCost.toFixed(2)} USDT`}</td>
+                              <td>{isFutures ? (pos.lot_kind ? `$${(pos.amount * livePrice).toFixed(2)}` : '-') : `$${currentValue.toFixed(2)} USDT`}</td>
+                              <td style={{fontSize: '0.8rem', whiteSpace: 'nowrap'}}>
+                                {pos.sl || pos.tp ? (
+                                  <>
+                                    {pos.sl ? <div style={{color: 'var(--danger)'}}>SL {fmtNum(pos.sl)}</div> : null}
+                                    {pos.tp ? <div style={{color: 'var(--success)'}}>TP {fmtNum(pos.tp)}</div> : null}
+                                  </>
+                                ) : <span style={{color: 'var(--text-muted)'}}>-</span>}
+                              </td>
                               <td style={{color: pnlColor, fontWeight: 'bold'}}>
                                 {pnlSign}{pnlUsd.toFixed(2)} USDT ({pnlSign}{pnlPct.toFixed(2)}%)
                               </td>

@@ -55,14 +55,36 @@ class Book:
         return self.p.balance_usd + self.unrealized(prices)
 
     # ---------- booking ----------
-    def _book_trade(self, lot, action, qty, price, fee, pnl=None, reason=None, ticket=None):
+    def _book_trade(self, lot, action, qty, price, fee, pnl=None, reason=None, ticket=None, m=None):
         pct = None
         if pnl is not None and lot.avg_entry_price:
             pct = side_sign(lot.direction) * (price / lot.avg_entry_price - 1) * 100
         self.db.add(FuturesTrade(portfolio_id=self.p.id, symbol=lot.symbol, direction=lot.direction, action=action, amount=qty,
                                  price=price, profit_pct=pct, profit_usd=pnl, commission=fee,
-                                 net_profit_usd=(pnl - fee) if pnl is not None else None, reason=reason, ticket_id=ticket,
+                                 net_profit_usd=(pnl - fee) if pnl is not None else None,
+                                 reason=self._details(lot, action, qty, price, fee, reason, ticket, m), ticket_id=ticket,
                                  asset_class="crypto", margin_type="cross"))
+
+    def _details(self, lot, action, qty, price, fee, reason, ticket, m=None):
+        """Trade details shown on the history page (JSON in the reason column)."""
+        m = m if m is not None else meta(lot)
+        d = {"reason": reason, "mode": "REAL (Binance)" if self.real else "PAPER", "type": lot.lot_kind, "book": lot.book or None}
+        if action == "OPEN" and lot.sl:
+            d["stop_loss_price"] = float(lot.sl)
+            d["est_loss_usd"] = abs(float(lot.sl) - price) * qty
+        if action == "OPEN" and lot.tp:
+            d["take_profit_price"] = float(lot.tp)
+        d["fee_usd"] = round(fee, 4)
+        if ticket:
+            d["binance_order_id"] = ticket
+        if self.real and action == "OPEN":
+            d["sl_order_id"] = m.get("sl_algo")
+            d["tp_order_id"] = m.get("tp_algo")
+        if action == "CLOSE":
+            d["entry_price"] = lot.avg_entry_price
+            d["days_held"] = round(int(m.get("held", 0)) / 6, 1)
+        tidy = lambda v: float(f"{v:.6g}") if isinstance(v, float) else v      # 0.5993999999 -> 0.5994
+        return json.dumps({k: tidy(v) for k, v in d.items() if v is not None}, default=str)
 
     # ---------- real-mode helpers ----------
     def _ps(self, direction):
@@ -142,7 +164,7 @@ class Book:
             self.close(lot, price, "no exchange stop -> closed")
             return None
         set_meta(lot, m)
-        self._book_trade(lot, "OPEN", qty, price, fee, reason=reason, ticket=ticket)
+        self._book_trade(lot, "OPEN", qty, price, fee, reason=reason, ticket=ticket, m=m)
         self.db.commit()
         self.log(f"OPEN {kind} b{book} {direction} {sym} {qty:.6g} @ {price:.6g} (${qty * price:,.2f})")
         return lot
@@ -151,12 +173,13 @@ class Book:
         """Close a lot (or part of it with qty). filled=True: the exchange already closed it (SL/TP) at `price`."""
         qty = lot.amount if qty is None else min(qty, lot.amount)
         m = meta(lot)
+        close_ticket = None
         if self.real and not filled:
             if qty >= lot.amount - 1e-12:
                 self._unprotect(m)
             try:
                 f = bf.market_order(lot.symbol, self._close_side(lot.direction), self._ps(lot.direction), bf.round_qty(lot.symbol, qty, price) if qty < lot.amount else qty)
-                qty, price = f["qty"], f["price"] or price
+                qty, price, close_ticket = f["qty"], f["price"] or price, f["order_id"]
             except bf.TooSmall as e:
                 self.log(f"skip partial close {lot.symbol}: {e}")
                 return 0.0
@@ -170,7 +193,7 @@ class Book:
         pnl = side_sign(lot.direction) * qty * (price - lot.avg_entry_price)
         fee = qty * price * self.fee_rate
         self.p.balance_usd += pnl - fee
-        self._book_trade(lot, "CLOSE", qty, price, fee, pnl=pnl, reason=reason)
+        self._book_trade(lot, "CLOSE", qty, price, fee, pnl=pnl, reason=reason, ticket=close_ticket)
         if qty >= lot.amount - 1e-12:
             self.log(f"CLOSE {lot.lot_kind} b{lot.book} {lot.direction} {lot.symbol} @ {price:.6g} pnl ${pnl - fee:,.2f} ({reason})")
             self.db.delete(lot)
@@ -205,7 +228,8 @@ class Book:
             return False
         set_meta(lot, m)
         self.db.add(FuturesTrade(portfolio_id=self.p.id, symbol=lot.symbol, direction=lot.direction, action="OPEN", amount=qty,
-                                 price=price, commission=fee, reason=reason, asset_class="crypto"))
+                                 price=price, commission=fee, reason=self._details(lot, "OPEN", qty, price, fee, reason, None, m),
+                                 asset_class="crypto", margin_type="cross"))
         self.db.commit()
         self.log(f"ADD {lot.symbol} {qty:.6g} @ {price:.6g}")
         return True
