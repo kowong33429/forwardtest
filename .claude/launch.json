@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "frontend-test",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set NEXT_PUBLIC_API_URL=http://localhost:8011&& cd frontend && npx next dev -p 3011"],
+      "port": 3011
+    }
+  ]
+}
