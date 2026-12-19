@@ -471,6 +471,7 @@ def get_prices(db: Session = Depends(get_db)):
     prices = data_fetcher.get_live_prices(limit=30, additional_symbols=holding_symbols)
     return {"status": "success", "data": prices}
 
+@app.head("/api/ping", include_in_schema=False)  # UptimeRobot checks with HEAD
 @app.get("/api/ping")
 def ping():
     return {"status": "alive", "message": "Pong! Server is awake."}
