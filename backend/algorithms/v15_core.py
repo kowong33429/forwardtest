@@ -20,6 +20,7 @@ NOT ported (needs the research training set): the ML filter on books 2-3 (STRATE
 it until Jul 2021; expect slightly more losing book 2-3 trades than the backtest."""
 import logging
 import threading
+import time
 import numpy as np
 import pandas as pd
 
@@ -402,6 +403,161 @@ def _process_bars(book, lot, bars, last_bar, upto, real, log):
     return True
 
 
+_PLOCKS, _PLOCKS_GUARD = {}, threading.Lock()
+ORDER_FILES = ("v15.py", "small_v10.py")
+
+
+def _plock(pid):
+    """One lock per portfolio: the 4h tick and the 20 s guard must never touch the same orders at the same time."""
+    with _PLOCKS_GUARD:
+        return _PLOCKS.setdefault(pid, threading.RLock())
+
+
+def _real_portfolios(db):
+    from database import Portfolio
+    return db.query(Portfolio).filter(Portfolio.execution_type == "real", Portfolio.is_deleted == 0, Portfolio.file_name.in_(ORDER_FILES)).all()
+
+
+def _save(db, portfolio, st, commit=True):
+    state.put(db, "v15", st, portfolio.id, commit=commit)
+
+
+def sync_pending(book, st, pnd, final, price=None, enter=True):
+    """Real mode: bring one resting book-1 limit entry up to date. Every filled piece becomes a protected lot at once.
+    final=True (its bar is over): cancel what is left and sell the rest at market. `pnd` leaves st["pending"] only in the same
+    commit that books its last step, so no restart or lost connection can repeat or forget it.
+    enter=False: only cancel, do not sell the rest at market."""
+    db, sym, cid = book.db, pnd["sym"], pnd.get("cid")
+    from database import FuturesPosition
+    oid = pnd.get("order_id")
+    q = lambda: bf.query_order(sym, oid, cid)
+
+    def forget():
+        st["pending"] = [x for x in st.get("pending", []) if x is not pnd]
+
+    try:
+        try:
+            o = q()
+        except bf.BinanceError as e:
+            if e.code not in bf.NOT_FOUND or time.time() - float(pnd.get("t") or 0) < 15:
+                raise
+            o = {"status": "REJECTED", "executedQty": 0}          # the limit order never reached Binance
+        if final and o.get("status") not in bf.FINAL:
+            bf.cancel_order(sym, oid, cid)
+            o = q()
+            if o.get("status") not in bf.FINAL:
+                book.log(f"[REAL] limit order of {sym} is not cancelled yet ({o.get('status')}) -> next try in seconds")
+                return
+    except bf.BinanceError as e:
+        book.log(f"[REAL] limit order check {sym} failed: {e} -> next try in seconds")
+        return
+    filled, booked = float(o.get("executedQty", 0) or 0), float(pnd.get("booked") or 0)
+    done = o.get("status") == "FILLED"
+    lot = db.get(FuturesPosition, pnd["lot_id"]) if pnd.get("lot_id") else None
+    if filled > booked * (1 + 1e-9) + 1e-12:
+        avg = float(o.get("avgPrice") or 0) or pnd["limit"]
+        qty = filled - booked
+        px_ = (avg * filled - float(pnd.get("avg") or 0) * booked) / qty
+
+        def booked_now(l):
+            pnd.update(booked=filled, avg=avg, lot_id=l.id)
+            if done:
+                forget()
+            _save(db, book.p, st, commit=False)
+        why = pnd["reason"] + " (limit +5%)"
+        if lot is None:
+            extra = dict(pnd["extra"], last_bar=pnd["bar"])
+            lot = book._new_lot(sym, "SHORT", qty, px_, pnd["kind"], 1, SL, TP, extra, why, str(o.get("orderId") or oid), with_state=booked_now)
+        elif not book._apply_add(lot, qty, px_, why, str(o.get("orderId") or oid), None, [SL, TP], booked_now):
+            lot = None
+    elif done:
+        forget()
+        _save(db, book.p, st)
+    if done or not final:
+        return
+    rest, price = pnd["qty"] - filled, price or pnd["limit"]
+
+    def drop():
+        forget()
+        _save(db, book.p, st, commit=False)
+    if not enter or (pnd.get("lot_id") and lot is None):      # or the filled part is already closed again (stop): do not re-enter
+        drop(); db.commit()
+        return
+    try:
+        rq = bf.round_qty(sym, rest, price)
+    except (bf.TooSmall, bf.BinanceError) as e:
+        book.log(f"[REAL] rest of limit entry {sym} not filled: {e}")
+        drop(); db.commit()
+        return
+    if lot is not None:
+        book.add_qty(lot, rq, price, pnd["reason"] + " (rest of limit -> market)", [SL, TP], with_state=drop)
+    else:
+        book.open_qty(sym, "SHORT", rq, price, pnd["kind"], 1, SL, TP, dict(pnd["extra"], last_bar=pnd["bar"]),
+                      pnd["reason"] + " (limit missed -> market)", with_state=drop)
+
+
+def sync_funding(book, st):
+    """Real mode: add the funding Binance really paid / charged to the bot's balance (shorts on new coins can pay a lot).
+    Funding is per account, so this is only done while one real portfolio uses it. The first run goes back to the portfolio's start."""
+    from database import FuturesTrade
+    db, p = book.db, book.p
+    if len(_real_portfolios(db)) != 1:
+        book.log("[FUNDING] several real portfolios share the Binance account -> funding is not booked")
+        return
+    f = state.get(db, "funding", p.id, default=None)
+    if f is None:
+        born = pd.Timestamp(p.created_at) - pd.Timedelta(hours=7) if p.created_at else pd.Timestamp.utcnow().tz_localize(None)
+        f = dict(since=int(max(born, pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta(days=85)).timestamp() * 1000), seen=[], total=0.0)
+    try:
+        rows = bf.funding_income(f["since"])
+    except bf.BinanceError as e:
+        book.log(f"[FUNDING] not available now: {e}")
+        return
+    ours = {s for (s,) in db.query(FuturesTrade.symbol).filter(FuturesTrade.portfolio_id == p.id).distinct()}
+    seen = set(f["seen"])
+    new = [x for x in rows if str(x["tranId"]) not in seen and x["symbol"] in ours]
+    amt = sum(float(x["income"]) for x in new)
+    if rows:                                        # keep a 2-day overlap: late records are still found, tranId avoids doubles
+        f["since"] = max(f["since"], max(int(x["time"]) for x in rows) - 2 * 86400 * 1000)
+    f["seen"] = [str(x["tranId"]) for x in rows if int(x["time"]) >= f["since"]]
+    f["total"] = float(f["total"]) + amt
+    p.balance_usd += amt
+    state.put(db, "funding", f, p.id, commit=False)
+    db.commit()
+    if new:
+        book.log(f"[FUNDING] {len(new)} payments, ${amt:+,.2f} (total ${f['total']:+,.2f})")
+
+
+def guard(db, log=logger.info):
+    """Runs every 20 s. Real portfolios only (paused ones too: their positions still need stops): finds fills of resting
+    limit entries and protects them, finishes orders whose answer was lost, puts back missing stops, cancels resting entries of a
+    paused portfolio. Opens no new signals."""
+    if not bf.configured():
+        return
+    for p in _real_portfolios(db):
+        lock = _plock(p.id)
+        if not lock.acquire(blocking=False):
+            continue                                # the 4h tick is working on it
+        try:
+            db.expire_all()
+            book = Book(db, p, True, lambda m, n=p.algorithm_name: log(f"  [{n}] {m}"))
+            st = state.get(db, "v15", p.id, default={}) or {}
+            book.resolve_intents()
+            for pnd in list(st.get("pending", [])):
+                # normally the 4h tick ends an entry; here only if that failed (10 min late), or if the user paused the portfolio.
+                # More than one bar late: the signal is old, so cancel without entering.
+                late = market.now() - (pd.Timestamp(pnd["bar"]) + market.BAR)
+                sync_pending(book, st, pnd, final=bool(p.is_paused) or late > pd.Timedelta(minutes=10),
+                             enter=not p.is_paused and late < market.BAR)
+            book.heal_protection()
+            book.cancel_stale()
+        except Exception as e:
+            db.rollback()
+            log(f"  [GUARD] portfolio {p.id}: {type(e).__name__}: {e}")
+        finally:
+            lock.release()
+
+
 def run_portfolio(db, portfolio, cfg, log=print):
     real = getattr(portfolio, "execution_type", "paper") == "real"
     if real:
@@ -414,7 +570,13 @@ def run_portfolio(db, portfolio, cfg, log=print):
             log(f"[REAL] account setup failed (Hedge Mode is required): {e} -> no trading this tick")
             return {"status": "skipped", "reason": str(e)}
 
-    snap = snapshot(db, log=log)
+    snap = snapshot(db, log=log)                    # slow (market data): not under the lock, so the guard keeps working
+    with _plock(portfolio.id):
+        db.expire_all()                             # the guard may have booked something in the meantime
+        return _run_locked(db, portfolio, cfg, log, real, snap)
+
+
+def _run_locked(db, portfolio, cfg, log, real, snap):
     t = snap["bar"]
     px = snap["close"]
     book = Book(db, portfolio, real, log)
@@ -422,44 +584,24 @@ def run_portfolio(db, portfolio, cfg, log=print):
     summary = {"bar": str(t), "opened": [], "closed": [], "signals": snap["sig"], "news": snap["news"]}
 
     # 1) pending book-1 limit entries from the previous bar (tbt entry_limit: hit -> limit price, else market at the close)
-    for pnd in st.get("pending", []):
+    if real:
+        book.resolve_intents()
+    waiting = []                                    # limit orders of the bar in progress (a manual tick inside the bar): leave them
+    for pnd in list(st.get("pending", [])):
         sym = pnd["sym"]
+        if real:
+            known = {l.id for l in book.lots(TRADE_KINDS)}
+            sync_pending(book, st, pnd, final=pd.Timestamp(pnd["bar"]) <= t, price=px.get(sym))
+            if any(l.id not in known for l in book.lots(TRADE_KINDS)):
+                summary["opened"].append(sym)
+            continue
+        if pd.Timestamp(pnd["bar"]) > t:
+            waiting.append(pnd)
+            continue
         bars = snap["bars"].get(sym)
         bar = bars.loc[pd.Timestamp(pnd["bar"])] if bars is not None and pd.Timestamp(pnd["bar"]) in bars.index else None
         lot = None
-        if real:
-            try:
-                o = bf.query_order(sym, pnd["order_id"])
-                filled = float(o.get("executedQty", 0) or 0)
-                if o.get("status") != "FILLED":
-                    bf.cancel_order(sym, pnd["order_id"])
-                    o = bf.query_order(sym, pnd["order_id"])
-                    filled = float(o.get("executedQty", 0) or 0)
-                fill_px = float(o.get("avgPrice") or 0) or pnd["limit"]
-                rest_qty = pnd["qty"] - filled
-                lot = book._new_lot(sym, "SHORT", filled, fill_px, pnd["kind"], 1, SL, TP, pnd["extra"], pnd["reason"] + " (limit +5%)", str(pnd["order_id"])) if filled > 0 else None
-                if rest_qty > 0:
-                    try:
-                        q = bf.round_qty(sym, rest_qty, px.get(sym, fill_px))
-                        f = bf.market_order(sym, "SELL", "SHORT", q)
-                        if lot is None:
-                            lot = book._new_lot(sym, "SHORT", f["qty"], f["price"], pnd["kind"], 1, SL, TP, pnd["extra"], pnd["reason"] + " (limit missed -> market)", f["order_id"])
-                        else:                      # partial limit fill: top up the same lot and re-place its stops
-                            m = meta(lot)
-                            book._unprotect(m)
-                            lot.avg_entry_price = (lot.amount * lot.avg_entry_price + f["qty"] * f["price"]) / (lot.amount + f["qty"])
-                            lot.amount += f["qty"]
-                            book.p.balance_usd -= f["qty"] * f["price"] * book.fee_rate
-                            lot.sl, lot.tp = lot.avg_entry_price * (1 + SL), lot.avg_entry_price * (1 - TP)
-                            if not book._protect(lot, m):
-                                set_meta(lot, m); book.close(lot, f["price"], "no exchange stop -> closed"); lot = None
-                            else:
-                                set_meta(lot, m); db.commit()
-                    except (bf.TooSmall, bf.BinanceError) as e:
-                        log(f"[REAL] rest of limit entry {sym} not filled: {e}")
-            except bf.BinanceError as e:
-                log(f"[REAL] limit order check {sym} failed: {e}")
-        elif bar is not None:
+        if bar is not None:
             lim = pnd["limit"]
             if bar.high >= lim:
                 lot = book._new_lot(sym, "SHORT", pnd["notional"] / lim, lim, pnd["kind"], 1, SL, TP, pnd["extra"], pnd["reason"] + " (limit +5% filled)", None)
@@ -471,21 +613,30 @@ def run_portfolio(db, portfolio, cfg, log=print):
                                     dict(pnd["extra"], fresh=True, fresh_bar=pnd["bar"]), pnd["reason"] + " (limit missed -> close)", None)
                 if lot is not None:
                     m = meta(lot); m["last_bar"] = str(pd.Timestamp(pnd["bar"]) - market.BAR); set_meta(lot, m)
-        if lot is not None and real:
-            m = meta(lot); m["last_bar"] = pnd["bar"]; m["held"] = 0; set_meta(lot, m)
         if lot is not None:
             summary["opened"].append(sym)
         db.commit()
-    st["pending"] = []
+    if not real:
+        st["pending"] = waiting
+    _save(db, portfolio, st)
 
     # 2) exchange-side exits (real), then bar-by-bar exits / trailing for trade lots
     book.reconcile_real(px)
+    if real:
+        sync_funding(book, st)
+        others = [l for p in _real_portfolios(db) if p.id != portfolio.id for l in Book(db, p, True, log).lots()]
+        book.check_positions(px, others)
     for lot in book.lots(TRADE_KINDS):
         m = meta(lot)
         last = m.get("last_bar") or st.get("last_bar")
         if _process_bars(book, lot, snap["bars"].get(lot.symbol), last, t, real, log):
             m = meta(lot); m["last_bar"] = str(t); set_meta(lot, m)
     db.commit()
+
+    if st.get("last_bar") == str(t):                # this bar was traded already (manual tick): never enter the same signals twice
+        log("[TICK] this bar is already done -> only checked orders and stops")
+        _save(db, portfolio, st)
+        return summary
 
     # 3) capital for sizing (period start), brake, kill
     eq = book.equity(px)
@@ -511,7 +662,7 @@ def run_portfolio(db, portfolio, cfg, log=print):
             book.close(lot, px.get(lot.symbol, lot.avg_entry_price), "KILL: -30% in a month")
         portfolio.is_paused = 1
         st["last_bar"] = str(t)
-        state.put(db, "v15", st, portfolio.id)
+        _save(db, portfolio, st)
         db.commit()
         return summary
 
@@ -524,7 +675,7 @@ def run_portfolio(db, portfolio, cfg, log=print):
     if not snap["ok"]:
         log("[DATA] last bar incomplete -> no new trades this tick (SMALL.md: never open on missing data)")
         st["last_bar"] = str(t)
-        state.put(db, "v15", st, portfolio.id)
+        _save(db, portfolio, st)
         return summary
 
     # 5) new listing / news shorts per book
@@ -542,7 +693,7 @@ def run_portfolio(db, portfolio, cfg, log=print):
     books = {1: b1, 2: {s: ("listing", "bar-6 listing short") for s in sig["e6"]},
              3: {s: ("listing", "flow listing short (24h taker selling)") for s in sig["flow"]}}
     gross = {b: sum(l.amount * px.get(l.symbol, l.avg_entry_price) for l in book.lots(TRADE_KINDS) if l.book == b) for b in (1, 2, 3)}
-    pending = []
+    pending = st.setdefault("pending", [])
     for bno, entries in books.items():
         held_syms = {l.symbol for l in book.lots(TRADE_KINDS) if l.book == bno} | {p["sym"] for p in pending if bno == 1}
         cand = []
@@ -587,12 +738,24 @@ def run_portfolio(db, portfolio, cfg, log=print):
                     try:
                         q = bf.round_qty(sym, notional / lim, lim, market_order=False)
                         book._ensure_symbol(sym)
-                        p["order_id"] = bf.limit_order(sym, "SELL", "SHORT", q, lim)
-                        p["qty"] = q
                     except (bf.TooSmall, bf.BinanceError) as e:
                         log(f"[REAL] limit entry {sym} not placed: {e}")
                         continue
-                pending.append(p)
+                    p.update(cid=book.new_id(), qty=q, t=time.time())
+                    pending.append(p)
+                    _save(db, portfolio, st)        # written down before it is sent
+                    try:
+                        p["order_id"] = bf.limit_order(sym, "SELL", "SHORT", q, lim, client_id=p["cid"])
+                    except bf.BinanceUnknown as e:
+                        log(f"[REAL] limit entry {sym}: {e} -> will ask Binance, not sending it again")
+                    except bf.BinanceError as e:
+                        log(f"[REAL] limit entry {sym} not placed: {e}")
+                        pending.remove(p)
+                        _save(db, portfolio, st)
+                        continue
+                else:
+                    pending.append(p)
+                _save(db, portfolio, st)
                 log(f"LIMIT short {sym} ${notional:,.2f} @ {lim:.6g} ({why})")
             else:
                 lot = book.open(sym, "SHORT", notional, price, kind, bno, SL, TP, extra, why)
@@ -600,7 +763,6 @@ def run_portfolio(db, portfolio, cfg, log=print):
                     m = meta(lot); m["last_bar"] = str(t); set_meta(lot, m); db.commit()
                     summary["opened"].append(sym)
             gross[bno] += notional
-    st["pending"] = pending
 
     # pyramid: +0.5 tranche into an open book-1 short after a 20% fall (exit levels unchanged)
     for lot in book.lots(TRADE_KINDS):
@@ -635,6 +797,6 @@ def run_portfolio(db, portfolio, cfg, log=print):
         book.set_target(sym, "overlay", tn / p_, p_, OV_BAND * cap, "overlay rebalance")
 
     st["last_bar"] = str(t)
-    state.put(db, "v15", st, portfolio.id)
+    _save(db, portfolio, st)
     db.commit()
     return summary

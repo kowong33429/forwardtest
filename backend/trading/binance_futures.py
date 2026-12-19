@@ -4,6 +4,8 @@ Safety rules built in:
 - every quantity is rounded DOWN to the symbol's step size; orders below the minimum quantity / notional are refused
   (raise TooSmall) instead of being sent;
 - any HTTP error raises BinanceError, so a rejected order can never be recorded as a filled position;
+- a lost connection / 5xx / timeout raises BinanceUnknown: the order MAY have been executed. Every order carries our own id, so
+  the caller looks it up later (find_order) instead of sending it again;
 - market orders use newOrderRespType=RESULT, so the real fill price (avgPrice) and filled quantity are returned;
 - stop-loss / take-profit live ON THE EXCHANGE as conditional (algo) orders: since 2025-12-09 Binance only accepts them on
   POST /fapi/v1/algoOrder (POST /fapi/v1/order rejects them with -4120);
@@ -29,6 +31,10 @@ class BinanceError(Exception):
     def __init__(self, code, msg, status=None):
         super().__init__(f"Binance error {code}: {msg}")
         self.code, self.msg, self.status = code, msg, status
+
+
+class BinanceUnknown(BinanceError):
+    """No clear answer: the request may or may not have been executed. Never send the order again before looking it up."""
 
 
 class TooSmall(Exception):
@@ -57,11 +63,16 @@ def _request(method, path, params=None, signed=True):
         q += "&signature=" + hmac.new(secret.encode(), q.encode(), hashlib.sha256).hexdigest()
     else:
         q = urllib.parse.urlencode(params)
-    r = requests.request(method, f"{base}{path}?{q}", headers={"X-MBX-APIKEY": key}, timeout=20)
+    try:
+        r = requests.request(method, f"{base}{path}?{q}", headers={"X-MBX-APIKEY": key}, timeout=20)
+    except requests.RequestException as e:     # do not put str(e) in the message: it contains the signed URL
+        raise BinanceUnknown(-9002, f"no answer from Binance ({type(e).__name__}) on {method} {path}") from None
     try:
         data = r.json()
     except ValueError:
         data = {"code": r.status_code, "msg": r.text[:200]}
+    if r.status_code >= 500 or r.status_code == 408 or (isinstance(data, dict) and data.get("code") in (-1006, -1007)):
+        raise BinanceUnknown(data.get("code", r.status_code) if isinstance(data, dict) else r.status_code, f"status unknown on {method} {path}", r.status_code)
     if r.status_code != 200 or (isinstance(data, dict) and isinstance(data.get("code"), int) and data["code"] < 0):
         raise BinanceError(data.get("code", r.status_code) if isinstance(data, dict) else r.status_code,
                            data.get("msg", str(data)) if isinstance(data, dict) else str(data), r.status_code)
@@ -136,57 +147,124 @@ def account():
     return _request("GET", "/fapi/v2/account")
 
 
+def position_qty(acc):
+    """{(symbol, 'LONG' / 'SHORT'): open quantity (positive)} from account()."""
+    return {(p["symbol"], p["positionSide"]): abs(float(p["positionAmt"])) for p in acc.get("positions", []) if float(p["positionAmt"])}
+
+
+def funding_income(start_ms):
+    """Funding paid (-) / received (+) since start_ms, oldest first: list of dict(symbol, income, time, tranId)."""
+    out, seen = [], set()
+    while True:
+        rows = _request("GET", "/fapi/v1/income", {"incomeType": "FUNDING_FEE", "startTime": int(start_ms), "limit": 1000})
+        new = [r for r in rows if str(r["tranId"]) not in seen]
+        out += new
+        seen |= {str(r["tranId"]) for r in new}
+        if len(rows) < 1000 or not new:
+            return sorted(out, key=lambda r: int(r["time"]))
+        start_ms = max(int(r["time"]) for r in rows)
+
+
 # ---------------- orders ----------------
+NOT_FOUND = (-2013,)
+FINAL = ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED")
+
+
+def find_order(sym, client_id):
+    """Order by our own id, or None if Binance does not know it. Raises BinanceUnknown if Binance cannot be reached."""
+    try:
+        return query_order(sym, client_id=client_id)
+    except BinanceError as e:
+        if e.code in NOT_FOUND:
+            return None
+        raise
+
+
+def _send_order(params):
+    """POST an order; if the answer is lost, look it up by our id. Not found yet is still 'unknown' (it may arrive late)."""
+    try:
+        return _request("POST", "/fapi/v1/order", params)
+    except BinanceUnknown:
+        if not params.get("newClientOrderId"):
+            raise
+        for _ in range(3):
+            time.sleep(1)
+            try:
+                o = find_order(params["symbol"], params["newClientOrderId"])
+            except BinanceError:
+                continue
+            if o is not None:
+                return o
+        raise
+
+
 def market_order(sym, side, position_side, qty, client_id=None):
     """Market order. Returns dict(order_id, qty=filled qty, price=average fill price). Raises on reject / no fill."""
-    r = _request("POST", "/fapi/v1/order", {"symbol": sym, "side": side, "positionSide": position_side, "type": "MARKET",
-                                            "quantity": fmt(qty), "newOrderRespType": "RESULT", "newClientOrderId": client_id})
+    r = _send_order({"symbol": sym, "side": side, "positionSide": position_side, "type": "MARKET",
+                     "quantity": fmt(qty), "newOrderRespType": "RESULT", "newClientOrderId": client_id})
     filled = float(r.get("executedQty", 0) or 0)
     if filled <= 0:
         # RESULT can come back before the fill is booked: ask once more
         time.sleep(0.5)
-        r = query_order(sym, r["orderId"])
+        try:
+            r = query_order(sym, r["orderId"])
+        except BinanceError as e:              # the order was accepted, so its result is unknown, not failed
+            raise BinanceUnknown(e.code, f"market order {r.get('orderId')} on {sym} accepted, result not known yet") from None
         filled = float(r.get("executedQty", 0) or 0)
     if filled <= 0:
-        raise BinanceError(-9001, f"market order {r.get('orderId')} on {sym} not filled (status {r.get('status')})")
+        kind = BinanceError if r.get("status") in FINAL else BinanceUnknown
+        raise kind(-9001, f"market order {r.get('orderId')} on {sym} not filled (status {r.get('status')})")
     return dict(order_id=str(r["orderId"]), qty=filled, price=float(r.get("avgPrice") or 0) or None, status=r.get("status"))
 
 
 def limit_order(sym, side, position_side, qty, price, client_id=None):
-    r = _request("POST", "/fapi/v1/order", {"symbol": sym, "side": side, "positionSide": position_side, "type": "LIMIT",
-                                            "timeInForce": "GTC", "quantity": fmt(qty), "price": fmt(round_price(sym, price)),
-                                            "newClientOrderId": client_id})
+    r = _send_order({"symbol": sym, "side": side, "positionSide": position_side, "type": "LIMIT",
+                     "timeInForce": "GTC", "quantity": fmt(qty), "price": fmt(round_price(sym, price)),
+                     "newClientOrderId": client_id})
     return str(r["orderId"])
 
 
-def query_order(sym, order_id):
-    return _request("GET", "/fapi/v1/order", {"symbol": sym, "orderId": order_id})
+def query_order(sym, order_id=None, client_id=None):
+    return _request("GET", "/fapi/v1/order", {"symbol": sym, "orderId": order_id, "origClientOrderId": None if order_id else client_id})
 
 
-def cancel_order(sym, order_id):
+def cancel_order(sym, order_id=None, client_id=None):
     try:
-        return _request("DELETE", "/fapi/v1/order", {"symbol": sym, "orderId": order_id})
+        return _request("DELETE", "/fapi/v1/order", {"symbol": sym, "orderId": order_id, "origClientOrderId": None if order_id else client_id})
     except BinanceError as e:
         if e.code in (-2011, -2013):   # unknown order / already gone
             return None
         raise
 
 
-def conditional_order(sym, side, position_side, qty, trigger, kind):
+def conditional_order(sym, side, position_side, qty, trigger, kind, client_id=None):
     """Exchange-side STOP_MARKET / TAKE_PROFIT_MARKET (algo order). Returns algoId (str)."""
-    r = _request("POST", "/fapi/v1/algoOrder", {"algoType": "CONDITIONAL", "symbol": sym, "side": side, "positionSide": position_side,
-                                                "type": kind, "quantity": fmt(qty), "triggerPrice": fmt(round_price(sym, trigger)),
-                                                "workingType": "CONTRACT_PRICE"})
-    return str(r["algoId"])
+    p = {"algoType": "CONDITIONAL", "symbol": sym, "side": side, "positionSide": position_side, "type": kind,
+         "quantity": fmt(qty), "triggerPrice": fmt(round_price(sym, trigger)), "workingType": "CONTRACT_PRICE", "clientAlgoId": client_id}
+    try:
+        return str(_request("POST", "/fapi/v1/algoOrder", p)["algoId"])
+    except BinanceUnknown:
+        for _ in range(3 if client_id else 0):
+            time.sleep(1)
+            try:
+                return str(query_conditional(client_id)["algoId"])
+            except BinanceError:
+                continue
+        raise
+
+
+def _algo_ref(i):
+    """Binance algo ids are numbers; our own client ids start with letters."""
+    return {"algoId": i} if str(i).isdigit() else {"clientAlgoId": i}
 
 
 def query_conditional(algo_id):
-    return _request("GET", "/fapi/v1/algoOrder", {"algoId": algo_id})
+    return _request("GET", "/fapi/v1/algoOrder", _algo_ref(algo_id))
 
 
 def cancel_conditional(algo_id):
     try:
-        return _request("DELETE", "/fapi/v1/algoOrder", {"algoId": algo_id})
+        return _request("DELETE", "/fapi/v1/algoOrder", _algo_ref(algo_id))
     except BinanceError as e:
         if e.code in (-2011, -2013, -20130):
             return None
