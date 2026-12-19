@@ -74,14 +74,19 @@ def test_modify_sl_tp(backend_modules):
     assert svc.modify_position(123, 1, 2)["status"] == "error"
 
 
-def test_close_order_netting_account(backend_modules, mock_bridge):
-    """On a NETTING account the opposite deal closes the position."""
-    mock_bridge.reset(margin_mode="netting")
+@pytest.mark.parametrize("margin_mode", ["netting", "hedging"])
+def test_close_order_by_ticket(backend_modules, mock_bridge, margin_mode):
+    mock_bridge.reset(margin_mode=margin_mode)
     svc = backend_modules["mt5_service"]
-    svc.execute_trade(SYM, "LONG", 0.01, sl=0, tp=0)
+    ticket = svc.execute_trade(SYM, "LONG", 0.01, sl=0, tp=0)["ticket"]
     assert len(svc.get_open_positions()) == 1
-    assert svc.execute_trade(SYM, "SHORT", 0.01, sl=0, tp=0, comment="Close position")["status"] == "success"
+    assert svc.get_position_deals(ticket) is None
+    res = svc.close_position(ticket)
+    assert res["status"] == "success" and res["already_closed"] is False
     assert svc.get_open_positions() == []
+    assert svc.get_position_deals(ticket)["price"] == res["price"]
+    assert svc.close_position(ticket)["already_closed"] is True
+    assert svc.close_position(123)["status"] == "not_found"
 
 
 def test_market_closed_order_reports_error(backend_modules, mock_bridge):

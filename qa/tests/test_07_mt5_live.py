@@ -107,9 +107,8 @@ def test_live_open_close_order(bridge):
         time.sleep(1)
         assert any(p["ticket"] == ticket for p in bridge.get("/positions").json()), "opened order not visible"
     finally:
-        c = bridge.post("/trade", json={"symbol": LIVE_SYM, "action": "sell", "volume": vol, "comment": "QA-LIVE-CLOSE"}).json()
-        assert c.get("success"), f"close deal failed: {c}"
+        c = bridge.post("/close", json={"ticket": ticket, "comment": "QA-LIVE-CLOSE"}).json()   # by ticket: an opposite order would open a hedge
+        assert c.get("success"), f"close failed - CLOSE #{ticket} MANUALLY IN MT5: {c}"
     time.sleep(1)
     left = [p for p in bridge.get("/positions").json() if p["comment"].startswith("QA-LIVE")]
-    assert not left, (f"QA positions still open after close (hedging account: the opposite deal opened a new "
-                      f"position instead of closing) - CLOSE THEM MANUALLY IN MT5: {left}")
+    assert not left, f"QA positions still open after close - CLOSE THEM MANUALLY IN MT5: {left}"

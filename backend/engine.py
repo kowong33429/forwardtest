@@ -5,6 +5,7 @@ import threading
 from datetime import datetime, timedelta
 import logging
 import json
+import re
 import numpy as np
 from database import SessionLocal, Portfolio, Position, Trade, EngineLog, FuturesPosition, FuturesTrade
 from services import binance_service, mt5_service
@@ -109,7 +110,7 @@ def reconcile_mt5_positions(db, portfolio, tradable_symbols):
     Make futures_positions match what is really open on MT5:
       - DB position whose ticket is gone from MT5 -> closed by broker (SL/TP/manual): record real P&L
       - DB position whose volume/entry differs      -> update from MT5
-      - MT5 position (our magic) not tracked in DB  -> adopt it so the engine manages it
+      - MT5 position (our magic) not tracked in DB  -> adopt it if it belongs to this portfolio (owns_mt5_position)
     Returns False if MT5 positions could not be fetched (caller must not trade blind).
     """
     mt5_positions = mt5_service.get_open_positions()
@@ -153,9 +154,14 @@ def reconcile_mt5_positions(db, portfolio, tradable_symbols):
         db.commit()
         log_system_event(db, portfolio.id, msg)
 
+    sole_owner = db.query(Portfolio).filter(Portfolio.id != portfolio.id, Portfolio.is_deleted == 0, Portfolio.algo_type == 'forex',
+                                            Portfolio.execution_type == 'real').count() == 0
     tracked = {str(t[0]) for t in db.query(FuturesPosition.ticket_id).filter(FuturesPosition.ticket_id.isnot(None)).all()}
     for ticket, mp in open_by_ticket.items():
         if ticket in tracked or mp.get('magic') != MT5_MAGIC or mp.get('symbol') not in tradable_symbols:
+            continue
+        if not owns_mt5_position(portfolio.id, mp.get('comment'), sole_owner):
+            logger.warning(f"  MT5 SYNC: ignoring {mp['symbol']} #{ticket} (comment '{mp.get('comment')}'): not opened by portfolio {portfolio.id}")
             continue
         direction = "LONG" if mp.get('type') == 0 else "SHORT"
         msg = (f"MT5 SYNC: adopted untracked MT5 position {mp['symbol']} #{ticket} {direction} {mp['volume']}@{mp['price_open']} "
@@ -261,6 +267,12 @@ def monitor_forex_positions(portfolio_id: int):
 def mt5_order_comment(portfolio_id):
     """MT5 order comment that tags which portfolio opened the order (several portfolios can share one MT5 account)."""
     return f"FT-P{portfolio_id}"
+
+def owns_mt5_position(portfolio_id, comment, sole_owner):
+    """Orders tagged FT-P<id> belong to that portfolio only. Orders without a tag (opened before tagging) are
+    accepted only when this is the only real forex portfolio, because otherwise the owner is unknown."""
+    tag = re.match(r"FT-P(\d+)$", (comment or "").strip())
+    return int(tag.group(1)) == portfolio_id if tag else sole_owner
 
 def _algo_module(portfolio):
     if not portfolio.file_name:
@@ -732,7 +744,7 @@ def tick_engine(algo_name=None, portfolio_id=None):
                                 sl_val_api = round(float(raw_sl), 3) if raw_sl not in (None, "", "None", "null") else 0.0
                                 tp_val_api = round(float(raw_tp), 3) if raw_tp not in (None, "", "None", "null") else 0.0
                                 
-                                res = mt5_service.execute_trade(sym, direction, buy_amount, sl=sl_val_api, tp=tp_val_api, comment="Open position")
+                                res = mt5_service.execute_trade(sym, direction, buy_amount, sl=sl_val_api, tp=tp_val_api, comment=mt5_order_comment(portfolio.id))
                                 if res.get("status") != "success":
                                     msg = res.get('message', '')
                                     if "closed" in msg.lower():

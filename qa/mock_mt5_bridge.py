@@ -2,7 +2,7 @@
 Fake MT5 bridge for QA.
 
 Speaks the same HTTP API as mt5-bridge/main.py (/, /account, /trade, /positions,
-/modify, /symbol, /history) with the same Bearer-token check, but keeps an in-memory
+/modify, /close, /deals, /symbol, /history) with the same Bearer-token check, but keeps an in-memory
 account instead of talking to MetaTrader. Pre-deploy QA points the backend at this
 server so order open / close flows can be tested without touching a real account.
 
@@ -38,7 +38,8 @@ def _reset():
     STATE.update({
         "balance": START_BALANCE,
         "positions": [],   # dicts shaped like MT5 TradePosition._asdict()
-        "deals": [],       # every /trade and /modify request received
+        "exits": {},       # ticket -> exit summary of closed positions (served by /deals)
+        "deals": [],       # every /trade, /modify and /close request received
         "margin_mode": os.getenv("MOCK_MT5_MARGIN_MODE", "hedging"),  # Exness default is hedging
         "market_open": True,
     })
@@ -67,6 +68,11 @@ class ModifyRequest(BaseModel):
     ticket: int
     sl: float = 0.0
     tp: float = 0.0
+
+
+class CloseRequest(BaseModel):
+    ticket: int
+    comment: str = "Close position"
 
 
 class QAConfig(BaseModel):
@@ -159,6 +165,36 @@ def modify(req: ModifyRequest):
             return {"success": False, "error_code": 10013, "message": "Invalid request: position not found"}
         pos["sl"], pos["tp"] = req.sl, req.tp
         return {"success": True, "order_ticket": req.ticket, "message": "Modification successful"}
+
+
+@app.post("/close")
+def close(req: CloseRequest):
+    """Like the real bridge: closes exactly this ticket, on hedging and netting accounts alike."""
+    with _lock:
+        STATE["deals"].append({"kind": "close", **req.model_dump(), "time": time.time()})
+        pos = next((p for p in STATE["positions"] if p["ticket"] == req.ticket), None)
+        if not pos:
+            if req.ticket in STATE["exits"]:
+                return {"success": True, "already_closed": True, **STATE["exits"][req.ticket]}
+            raise HTTPException(status_code=404, detail=f"Position {req.ticket} not found")
+        if not STATE["market_open"]:
+            return {"success": False, "error_code": 10018, "message": "Market closed"}
+        price = _price(pos["symbol"])
+        diff = price - pos["price_open"] if pos["type"] == 0 else pos["price_open"] - price
+        profit = round(diff * pos["volume"] * (100 if "XAU" in pos["symbol"].upper() else 100000), 2)
+        STATE["positions"].remove(pos)
+        STATE["balance"] = round(STATE["balance"] + profit, 2)
+        STATE["exits"][req.ticket] = {"price": price, "volume": pos["volume"], "profit": profit, "commission": 0.0,
+                                      "swap": 0.0, "time": int(time.time()), "reason": 3}
+        return {"success": True, "already_closed": False, "order_ticket": next(_tickets), **STATE["exits"][req.ticket]}
+
+
+@app.get("/deals")
+def deals(ticket: int):
+    with _lock:
+        if ticket not in STATE["exits"]:
+            raise HTTPException(status_code=404, detail=f"No exit deals for position {ticket}")
+        return STATE["exits"][ticket]
 
 
 @app.get("/symbol")
