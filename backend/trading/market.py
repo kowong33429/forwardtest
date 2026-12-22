@@ -19,25 +19,48 @@ BAR_MS = 4 * 3600 * 1000
 AS_OF = None            # pd.Timestamp (UTC, naive) to replay history; None = live
 _lock = threading.Lock()
 _used_weight = [0]
+_blocked_until = [0.0]  # Binance told this server to pause (429 / 418) until this time
+MAX_WAIT = 900          # longest total pause of one request; beyond that it fails (and is logged) instead of hanging the 4h tick
+
+
+class RateLimited(RuntimeError):
+    pass
+
+
+def _pause(seconds, waited, why, wait):
+    if not wait or waited + seconds > MAX_WAIT:
+        raise RateLimited(f"Binance rate limit ({why}): {seconds:.0f} s pause needed")
+    logger.warning(f"Binance rate limit ({why}): waiting {seconds:.0f} s")
+    time.sleep(seconds)
+    return waited + seconds
 
 
 def now():
     return AS_OF if AS_OF is not None else pd.Timestamp.utcnow().tz_localize(None)
 
 
-def _get(path, params=None, base=FAPI, retries=4):
-    """GET with retries and a simple guard on Binance's 1-minute IP weight (limit 2400)."""
+def _get(path, params=None, base=FAPI, retries=4, wait=True):
+    """GET with retries and a simple guard on Binance's 1-minute IP weight (limit 2400).
+    wait=False (web requests): raise RateLimited instead of pausing."""
+    waited = 0.0
     for k in range(retries):
         try:
-            if _used_weight[0] > 1800:
-                time.sleep(max(1.0, 61 - time.time() % 60))
+            left = _blocked_until[0] - time.time()
+            if left > 0:
+                waited = _pause(left, waited, "paused by Binance", wait)
+            if _used_weight[0] > 1800 and wait:
+                waited = _pause(max(1.0, 61 - time.time() % 60), waited, f"used weight {_used_weight[0]}", wait)
                 _used_weight[0] = 0
             r = requests.get(base + path, params=params or {}, timeout=20)
             w = r.headers.get("X-MBX-USED-WEIGHT-1M")
             if w is not None:
                 _used_weight[0] = int(w)
             if r.status_code in (418, 429):
-                time.sleep(float(r.headers.get("Retry-After", 10 * (k + 1))))
+                pause = float(r.headers.get("Retry-After") or 10 * (k + 1))
+                _blocked_until[0] = max(_blocked_until[0], time.time() + pause)
+                logger.warning(f"GET {path}: HTTP {r.status_code}, Binance asks to pause {pause:.0f} s")
+                if not wait:
+                    raise RateLimited(f"HTTP {r.status_code}")
                 continue
             if r.status_code >= 500:
                 time.sleep(2 * (k + 1))
@@ -85,6 +108,24 @@ def tickers_24h():
     return {t["symbol"]: float(t["quoteVolume"]) for t in _get("/fapi/v1/ticker/24hr")}
 
 
+_marks = {"t": 0.0, "tried": 0.0, "px": {}}
+_marks_lock = threading.Lock()
+
+
+def mark_prices(max_age=8):
+    """({symbol: mark price}, age in seconds) of all USDT-M futures - the price Binance itself uses for unrealized PnL.
+    Cached for every dashboard together; if Binance does not answer, the last known prices are returned with their real age."""
+    with _marks_lock:
+        if time.time() - _marks["tried"] > max_age:   # also spaces out the tries while Binance is down
+            try:
+                px = {d["symbol"]: float(d["markPrice"]) for d in _get("/fapi/v1/premiumIndex", retries=1, wait=False)}
+                _marks.update(t=time.time(), px={s: p for s, p in px.items() if p > 0})
+            except Exception as e:
+                logger.warning(f"mark prices not available ({type(e).__name__}: {e}); using the last known ones")
+            _marks["tried"] = time.time()
+        return _marks["px"], (time.time() - _marks["t"] if _marks["t"] else None)
+
+
 def last_price(sym):
     if AS_OF is not None:
         k = _get("/fapi/v1/klines", dict(symbol=sym, interval="4h", startTime=int(AS_OF.value // 10**6), limit=1))
@@ -112,6 +153,7 @@ class KlineStore:
 
     def __init__(self):
         self.data = {}
+        self.since = {}      # symbol -> start of the history already asked for (younger coins simply have less)
         self.lock = threading.Lock()
 
     def _fetch(self, sym, start_ms=None, limit=1500):
@@ -130,7 +172,8 @@ class KlineStore:
         with self.lock:
             df = self.data.get(sym)
         need_start = since if since is not None else cut - bars * BAR
-        if df is None or df.empty or df.index[0] > need_start + BAR:
+        known = self.since.get(sym)
+        if df is None or df.empty or known is None or need_start + BAR < known:
             start = int(need_start.value // 10**6)
             parts = []
             while True:
@@ -142,8 +185,11 @@ class KlineStore:
                     break
                 start = int(part.index[-1].value // 10**6) + BAR_MS
             df = pd.concat(parts) if parts else pd.DataFrame(columns=COLS, dtype=float)
+            self.since[sym] = need_start
         elif df.index[-1] < cut - BAR:
-            new = self._fetch(sym, int(df.index[-1].value // 10**6), 1500)
+            # only the missing bars (+ the last known one and the one in progress): weight 1 per coin instead of 10
+            missing = int((cut - df.index[-1]) / BAR)
+            new = self._fetch(sym, int(df.index[-1].value // 10**6), min(missing + 1, 1500))
             df = pd.concat([df, new])
         df = df[~df.index.duplicated(keep="last")].sort_index()
         df = df[df.index < cut]

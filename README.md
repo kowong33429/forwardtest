@@ -96,6 +96,7 @@ DATABASE_URL="ใส่ URL ฐานข้อมูลออนไลน์ (�
 
 **[General & System]**
 - `GET /api/ping` - เช็คสถานะเซิร์ฟเวอร์ว่าเปิดอยู่หรือไม่
+- `GET /api/engine/health` - เช็คว่าบอทคริปโตไม่ขาดรอบ 4 ชม. (ตอบ 503 ถ้าขาดรอบหรือรอบล่าสุด error) ใช้กับ UptimeRobot
 - `GET /market/prices` - ดึงราคาเหรียญล่าสุดจากตลาด (Market Data)
 
 **[Portfolio & Trading]**

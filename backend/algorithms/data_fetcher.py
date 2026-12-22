@@ -174,70 +174,36 @@ def get_market_data(additional_symbols=None, algo_type="crypto"):
             data_dict[sym] = df
     return data_dict
 
-def get_live_prices(limit=50, additional_symbols=None):
-    """Fetch live prices for the top N USDT pairs plus any additionally specified symbols"""
+def get_live_prices(limit=50, spot_symbols=(), forex_symbols=()):
+    """Ticker prices: top N USDT pairs + held spot coins (Binance), + held forex symbols (MT5).
+    Binance futures positions are NOT priced here: see trading.market.mark_prices()."""
     try:
         ranked, all_usdt = _get_usdt_ranking()
-        if not ranked:
-            return []
+        prices = []
+        if ranked:
+            wanted = list(ranked[:limit])
+            if 'BTCUSDT' not in wanted:
+                wanted.insert(0, 'BTCUSDT')
+            wanted.extend(s for s in spot_symbols if s in all_usdt and s not in wanted)
 
-        wanted = list(ranked[:limit])
-        if 'BTCUSDT' not in wanted:
-            wanted.insert(0, 'BTCUSDT')
-        if additional_symbols:
-            wanted.extend(s for s in additional_symbols if s in all_usdt and s not in wanted)
+            # Only request the symbols we display (~KBs instead of ~2 MB)
+            symbols_param = quote(json.dumps(wanted, separators=(',', ':')))
+            data = safe_binance_request(f"/api/v3/ticker/24hr?symbols={symbols_param}")
+            by_symbol = {d['symbol']: d for d in data} if isinstance(data, list) else {}
+            prices = [{"symbol": s, "price": float(by_symbol[s]['lastPrice']), "change": float(by_symbol[s]['priceChangePercent'])}
+                      for s in wanted if s in by_symbol]
 
-        # Only request the symbols we display (~KBs instead of ~2 MB)
-        symbols_param = quote(json.dumps(wanted, separators=(',', ':')))
-        data = safe_binance_request(f"/api/v3/ticker/24hr?symbols={symbols_param}")
+        for sym in forex_symbols:
+            try:
+                resp = requests.get(f"{mt5_service.BASE_URL}/symbol", params={"symbol": sym}, headers=mt5_service.HEADERS, timeout=5)
+                if resp.status_code == 200:
+                    spec = resp.json()
+                    ask, bid = spec.get("ask", 0), spec.get("bid", 0)
+                    if ask > 0 and bid > 0:
+                        prices.append({"symbol": sym, "price": (ask + bid) / 2, "change": float(spec.get("price_change", 0.0))})
+            except Exception as e:
+                logger.warning(f"Failed to fetch live price for MT5 symbol {sym}: {e}")
 
-        if not data or not isinstance(data, list):
-            return []
-
-        by_symbol = {d['symbol']: d for d in data}
-        top_pairs = [by_symbol[s] for s in wanted if s in by_symbol]
-
-        # Format for frontend
-        prices = [{"symbol": p['symbol'], "price": float(p['lastPrice']), "change": float(p['priceChangePercent'])} for p in top_pairs]
-        
-        if additional_symbols:
-            held_prices = [p for p in prices if p['symbol'] in additional_symbols]
-            logger.info(f"Current held crypto symbols prices: {held_prices}")
-            
-            # Fetch missing symbols from MT5 Bridge (Forex/Futures)
-            found_symbols = set(p['symbol'] for p in prices)
-            missing_symbols = [s for s in additional_symbols if s not in found_symbols]
-
-            # Coins held as Binance futures with no spot pair (new listings, 1000PEPEUSDT, ...): use the futures price.
-            if missing_symbols:
-                try:
-                    fut = requests.get("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=10).json()
-                    fut = {d['symbol']: d for d in fut} if isinstance(fut, list) else {}
-                    for sym in list(missing_symbols):
-                        if sym in fut:
-                            prices.append({"symbol": sym, "price": float(fut[sym]['lastPrice']), "change": float(fut[sym]['priceChangePercent'])})
-                            missing_symbols.remove(sym)
-                except Exception as e:
-                    logger.warning(f"Futures price fallback failed: {e}")
-            
-            for sym in missing_symbols:
-                try:
-                    from services.mt5_service import BASE_URL, HEADERS
-                    resp = requests.get(f"{BASE_URL}/symbol", params={"symbol": sym}, headers=HEADERS, timeout=5)
-                    if resp.status_code == 200:
-                        spec = resp.json()
-                        ask = spec.get("ask", 0)
-                        bid = spec.get("bid", 0)
-                        if ask > 0 and bid > 0:
-                            mid_price = (ask + bid) / 2
-                            prices.append({
-                                "symbol": sym, 
-                                "price": mid_price, 
-                                "change": float(spec.get("price_change", 0.0))
-                            })
-                except Exception as e:
-                    logger.warning(f"Failed to fetch live price for MT5 symbol {sym}: {e}")
-        
         return prices
     except Exception as e:
         traceback.print_exc()

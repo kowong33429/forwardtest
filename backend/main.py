@@ -3,6 +3,7 @@ from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import traceback
+from datetime import timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import text, inspect
 from typing import List
@@ -13,6 +14,7 @@ from database import SessionLocal, Portfolio
 import engine
 from services import mt5_service
 from algorithms import data_fetcher, v15_core
+from trading import market
 from apscheduler.schedulers.background import BackgroundScheduler
 from auth import auth_router, get_current_admin
 from logger_setup import setup_logger, set_trace_id
@@ -465,11 +467,32 @@ def force_tick(admin: str = Depends(get_current_admin)):
 
 @app.get("/market/prices")
 def get_prices(db: Session = Depends(get_db)):
-    all_positions = db.query(database.Position).all()
-    f_positions = db.query(database.FuturesPosition).all()
-    holding_symbols = list(set([p.symbol for p in all_positions] + [p.symbol for p in f_positions]))
-    prices = data_fetcher.get_live_prices(limit=30, additional_symbols=holding_symbols)
-    return {"status": "success", "data": prices}
+    """data: ticker + held spot / forex symbols. futures: Binance mark prices of held crypto futures (never MT5, never spot).
+    futures_age: seconds since Binance last answered (null = never). A held symbol missing from `futures` has no known price."""
+    spot = {s for (s,) in db.query(database.Position.symbol).distinct()}
+    held = db.query(database.FuturesPosition.symbol, Portfolio.algo_type).join(Portfolio, Portfolio.id == database.FuturesPosition.portfolio_id).distinct().all()
+    forex = {s for s, t in held if t == 'forex'}
+    crypto = {s for s, t in held if t != 'forex'}
+    marks, age = market.mark_prices() if crypto else ({}, None)
+    prices = data_fetcher.get_live_prices(limit=30, spot_symbols=sorted(spot), forex_symbols=sorted(forex))
+    return {"status": "success", "data": prices, "futures": {s: marks[s] for s in crypto if s in marks},
+            "futures_age": round(age) if age is not None else None}
+
+ENGINE_MAX_GAP = timedelta(hours=4, minutes=40)   # a 4h round plus the time it needs
+
+@app.head("/api/engine/health", include_in_schema=False)  # for UptimeRobot: /api/ping stays 200 even when the bot misses its rounds
+@app.get("/api/engine/health")
+def engine_health(db: Session = Depends(get_db)):
+    """503 when an active crypto portfolio missed its 4h round or its last round failed."""
+    now, problems = database.get_bkk_time().replace(tzinfo=None), []
+    for p in db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'crypto').all():
+        last = db.query(database.EngineLog).filter(database.EngineLog.portfolio_id == p.id).order_by(database.EngineLog.timestamp.desc()).first()
+        since = last.timestamp if last else p.created_at
+        if since and now - since.replace(tzinfo=None) > ENGINE_MAX_GAP:
+            problems.append({"portfolio_id": p.id, "problem": "missed round", "last_round": str(since)})
+        elif last and '"status": "error"' in (last.logs_json or ""):
+            problems.append({"portfolio_id": p.id, "problem": "last round failed", "last_round": str(since)})
+    return JSONResponse(status_code=503 if problems else 200, content={"status": "error" if problems else "ok", "problems": problems})
 
 @app.head("/api/ping", include_in_schema=False)  # UptimeRobot checks with HEAD
 @app.get("/api/ping")

@@ -28,7 +28,11 @@ if DATABASE_URL.startswith("sqlite"):
 else:
     if DATABASE_URL.startswith("postgres://"):
         DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-    engine = create_engine(DATABASE_URL)
+    # A connection that died silently must raise an error within about a minute, not hang the 4h tick forever.
+    # pre_ping replaces dead pooled connections before use; keepalives / tcp_user_timeout end a wait on a dead one.
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300, connect_args={
+        "connect_timeout": 15, "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
+        "tcp_user_timeout": 60000})
     
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

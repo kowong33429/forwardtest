@@ -11,6 +11,8 @@ export default function Home() {
   const [portfolios, setPortfolios] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [prices, setPrices] = useState<any[]>([]);
+  // Binance mark prices of held crypto futures; age = seconds since Binance last answered
+  const [futures, setFutures] = useState<{ px: Record<string, number>; age: number | null } | null>(null);
   const { token, logout } = useAuth();
   const router = useRouter();
 
@@ -51,6 +53,7 @@ export default function Home() {
       const data = await res.json();
       if (data.status === "success") {
         setPrices(data.data);
+        setFutures({ px: data.futures || {}, age: data.futures_age ?? null });
       }
     } catch (e) {
       console.error("Error fetching prices:", e);
@@ -99,17 +102,32 @@ export default function Home() {
     return pos.amount * diff * contractSize(port, pos.symbol);
   };
 
+  // Crypto futures use the Binance futures mark price only. null = no price known (never pretend it equals the entry price).
+  const livePriceOf = (port: any, pos: any): number | null => {
+    if (pos.direction !== undefined && port.algo_type !== 'forex') return futures?.px[pos.symbol] ?? null;
+    return prices.find(p => p.symbol === pos.symbol)?.price ?? null;
+  };
+
+  const priceWarning = (port: any) => {
+    if (!futures) return null;
+    const all = [...(port.positions || []), ...(port.futures_positions || [])];
+    const missing = Array.from(new Set(all.filter((pos: any) => livePriceOf(port, pos) === null).map((pos: any) => pos.symbol)));
+    if (missing.length) return `No live price for ${missing.join(', ')}: total value is not complete`;
+    if (port.algo_type !== 'forex' && port.futures_positions?.length && (futures.age ?? 0) > 60) return `Binance prices are ${Math.round((futures.age ?? 0) / 60)} min old`;
+    return null;
+  };
+
   const calculateTotalValue = (port: any) => {
     let total = port.balance_usd;
     if (port.positions) {
       port.positions.forEach((pos: any) => {
-        const livePrice = prices.find(p => p.symbol === pos.symbol)?.price || pos.avg_entry_price;
+        const livePrice = livePriceOf(port, pos) ?? pos.avg_entry_price;
         total += pos.amount * livePrice;
       });
     }
     if (port.futures_positions) {
       port.futures_positions.forEach((pos: any) => {
-        const livePrice = prices.find(p => p.symbol === pos.symbol)?.price || pos.avg_entry_price;
+        const livePrice = livePriceOf(port, pos) ?? pos.avg_entry_price;
         total += futuresPnl(port, pos, livePrice);
       });
     }
@@ -248,6 +266,9 @@ export default function Home() {
                     );
                   })()}
                 </div>
+                {priceWarning(port) && (
+                  <div role="alert" style={{ color: '#fbbf24', fontSize: '0.85rem', marginBottom: '0.75rem' }}>⚠️ {priceWarning(port)}</div>
+                )}
                 <div style={{ color: 'var(--success)', fontWeight: 'bold', fontSize: '1.1rem' }}>
                   Cash Balance: ${port.balance_usd.toFixed(2)}
                 </div>
@@ -281,7 +302,8 @@ export default function Home() {
                       </thead>
                       <tbody>
                         {groupPositions([...(port.positions || []), ...(port.futures_positions || [])]).map((pos: any) => {
-                          const livePrice = prices.find(p => p.symbol === pos.symbol)?.price || pos.avg_entry_price;
+                          const known = livePriceOf(port, pos);
+                          const livePrice = known ?? pos.avg_entry_price;
                           const isFutures = pos.direction !== undefined;
                           const initialCost = pos.amount * pos.avg_entry_price * (isFutures ? contractSize(port, pos.symbol) : 1);
 
@@ -312,7 +334,7 @@ export default function Home() {
                               <td>{fmtNum(pos.amount)}</td>
                               <td>${fmtNum(pos.avg_entry_price)}</td>
                               <td>{isFutures ? (pos.lot_kind ? `$${initialCost.toFixed(2)}` : '-') : `$${initialCost.toFixed(2)} USDT`}</td>
-                              <td>{isFutures ? (pos.lot_kind ? `$${(pos.amount * livePrice).toFixed(2)}` : '-') : `$${currentValue.toFixed(2)} USDT`}</td>
+                              <td>{isFutures ? (pos.lot_kind && known !== null ? `$${(pos.amount * livePrice).toFixed(2)}` : '-') : `$${currentValue.toFixed(2)} USDT`}</td>
                               <td style={{fontSize: '0.8rem', whiteSpace: 'nowrap'}}>
                                 {pos.sl || pos.tp ? (
                                   <>
@@ -322,7 +344,7 @@ export default function Home() {
                                 ) : <span style={{color: 'var(--text-muted)'}}>-</span>}
                               </td>
                               <td style={{color: pnlColor, fontWeight: 'bold'}}>
-                                {pnlSign}{pnlUsd.toFixed(2)} USDT ({pnlSign}{pnlPct.toFixed(2)}%)
+                                {known === null ? <span style={{color: 'var(--text-muted)'}}>no price</span> : <>{pnlSign}{pnlUsd.toFixed(2)} USDT ({pnlSign}{pnlPct.toFixed(2)}%)</>}
                               </td>
                             </tr>
                           );
