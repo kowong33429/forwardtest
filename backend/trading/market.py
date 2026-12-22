@@ -108,7 +108,7 @@ def tickers_24h():
     return {t["symbol"]: float(t["quoteVolume"]) for t in _get("/fapi/v1/ticker/24hr")}
 
 
-_marks = {"t": 0.0, "tried": 0.0, "px": {}}
+_marks = {"t": 0.0, "tried": 0.0, "px": {}, "error": None}
 _marks_lock = threading.Lock()
 
 
@@ -119,11 +119,17 @@ def mark_prices(max_age=8):
         if time.time() - _marks["tried"] > max_age:   # also spaces out the tries while Binance is down
             try:
                 px = {d["symbol"]: float(d["markPrice"]) for d in _get("/fapi/v1/premiumIndex", retries=1, wait=False)}
-                _marks.update(t=time.time(), px={s: p for s, p in px.items() if p > 0})
+                _marks.update(t=time.time(), px={s: p for s, p in px.items() if p > 0}, error=None)
             except Exception as e:
+                _marks["error"] = f"{type(e).__name__}: {e}"[:300]
                 logger.warning(f"mark prices not available ({type(e).__name__}: {e}); using the last known ones")
             _marks["tried"] = time.time()
         return _marks["px"], (time.time() - _marks["t"] if _marks["t"] else None)
+
+
+def marks_error():
+    """Why the last try for mark prices failed (None = it worked)."""
+    return _marks["error"]
 
 
 def last_price(sym):

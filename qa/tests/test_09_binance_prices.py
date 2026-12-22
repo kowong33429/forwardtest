@@ -33,7 +33,7 @@ def mk(backend_modules, monkeypatch):
     monkeypatch.setattr(market.time, "sleep", sleep)
     monkeypatch.setattr(market, "_blocked_until", [0.0])
     monkeypatch.setattr(market, "_used_weight", [0])
-    monkeypatch.setattr(market, "_marks", {"t": 0.0, "tried": 0.0, "px": {}})
+    monkeypatch.setattr(market, "_marks", {"t": 0.0, "tried": 0.0, "px": {}, "error": None})
     market.clock = clock
     yield market
     del market.clock
@@ -106,6 +106,7 @@ def test_mark_prices_keep_last_known_with_age(mk, monkeypatch, bad):
     mk.clock["t"] += 100
     for _ in range(5):
         assert mk.mark_prices() == ({"AUSDT": 3.0}, 100.0)
+    assert mk.marks_error()
     assert len(calls) == 1 and sum(mk.clock["slept"]) == 0, "a web request must not hammer Binance or sleep"
 
 

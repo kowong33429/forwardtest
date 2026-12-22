@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import traceback
 from datetime import timedelta
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import text, inspect
 from typing import List
 import uvicorn
@@ -343,8 +343,8 @@ def delete_algorithm(algorithm_id: int, db: Session = Depends(get_db), admin: st
 
 @app.get("/portfolios", response_model=List[schemas.PortfolioResponse])
 def read_portfolios(db: Session = Depends(get_db)):
-    portfolios = db.query(database.Portfolio).filter(database.Portfolio.is_deleted == 0).all()
-    return portfolios
+    P = database.Portfolio   # selectinload: 4 queries in total instead of 3 per portfolio (each one is a slow round trip to the DB)
+    return db.query(P).options(selectinload(P.algorithm), selectinload(P.positions), selectinload(P.futures_positions)).filter(P.is_deleted == 0).all()
 
 @app.post("/portfolios", response_model=schemas.PortfolioResponse)
 def create_portfolio(req: schemas.PortfolioCreate, db: Session = Depends(get_db), admin: str = Depends(get_current_admin)):
@@ -476,7 +476,7 @@ def get_prices(db: Session = Depends(get_db)):
     marks, age = market.mark_prices() if crypto else ({}, None)
     prices = data_fetcher.get_live_prices(limit=30, spot_symbols=sorted(spot), forex_symbols=sorted(forex))
     return {"status": "success", "data": prices, "futures": {s: marks[s] for s in crypto if s in marks},
-            "futures_age": round(age) if age is not None else None}
+            "futures_age": round(age) if age is not None else None, "futures_error": market.marks_error() if crypto else None}
 
 ENGINE_MAX_GAP = timedelta(hours=4, minutes=40)   # a 4h round plus the time it needs
 
