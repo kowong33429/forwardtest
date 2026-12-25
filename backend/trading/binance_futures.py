@@ -152,11 +152,12 @@ def position_qty(acc):
     return {(p["symbol"], p["positionSide"]): abs(float(p["positionAmt"])) for p in acc.get("positions", []) if float(p["positionAmt"])}
 
 
-def funding_income(start_ms):
-    """Funding paid (-) / received (+) since start_ms, oldest first: list of dict(symbol, income, time, tranId)."""
+def funding_income(start_ms, kind="FUNDING_FEE"):
+    """Funding paid (-) / received (+) since start_ms, oldest first: list of dict(symbol, asset, income, time, tranId).
+    kind="TRANSFER": money moved into (+) / out of (-) the futures wallet."""
     out, seen = [], set()
     while True:
-        rows = _request("GET", "/fapi/v1/income", {"incomeType": "FUNDING_FEE", "startTime": int(start_ms), "limit": 1000})
+        rows = _request("GET", "/fapi/v1/income", {"incomeType": kind, "startTime": int(start_ms), "limit": 1000})
         new = [r for r in rows if str(r["tranId"]) not in seen]
         out += new
         seen |= {str(r["tranId"]) for r in new}

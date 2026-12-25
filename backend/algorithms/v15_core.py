@@ -528,6 +528,57 @@ def sync_funding(book, st):
         book.log(f"[FUNDING] {len(new)} payments, ${amt:+,.2f} (total ${f['total']:+,.2f})")
 
 
+def sync_deposits(book, st, px):
+    """Real mode: money the user moved into / out of the Binance futures wallet (USDT) becomes part of the bot's balance, and NEW
+    trades are sized from it at once instead of next Monday. Trades already open are left alone: each keeps a factor ("dep" in its meta)
+    that cancels the transfer until it is closed, so they follow the same rules at their old size. No signal, entry or exit rule changes.
+    Sizing capital and month start move by the same factor as the equity, so the brake still sees only trading results (e485).
+    The first run only starts watching: transfers made before it are never counted."""
+    db, p = book.db, book.p
+    if len(_real_portfolios(db)) != 1:
+        return                                      # one Binance account, several portfolios: whose money is it?
+    f = state.get(db, "deposits", p.id, default=None)
+    if f is None:
+        state.put(db, "deposits", dict(since=int(pd.Timestamp.utcnow().timestamp() * 1000), seen=[], total=0.0), p.id)
+        book.log("[DEPOSIT] now watching transfers; money moved from now on is counted")
+        return
+    try:
+        rows = bf.funding_income(f["since"], kind="TRANSFER")
+        new = [x for x in rows if str(x["tranId"]) not in set(f["seen"]) and x.get("asset") == "USDT"]
+        if not new:
+            return
+        amt = sum(float(x["income"]) for x in new)
+        wallet = float(bf.account().get("totalMarginBalance") or 0)
+    except bf.BinanceError as e:
+        book.log(f"[DEPOSIT] not available now: {e}")
+        return
+    eq = book.equity(px)
+    if eq <= 0 or eq + amt <= 0 or eq + amt > wallet * 1.05:      # never size from money that is not on Binance; tried again next round
+        book.log(f"[ALERT] transfer ${amt:+,.2f} NOT counted: bot ${eq:,.2f}, Binance ${wallet:,.2f} -> please check by hand")
+        return
+    k = (eq + amt) / eq
+    p.balance_usd += amt
+    p.initial_balance = float(p.initial_balance or 0) + amt       # money put in: only used to show profit on the web page
+    for key in ("cap", "mcap"):
+        if st.get(key):
+            st[key] = float(st[key]) * k
+    lots = book.lots()
+    for l in lots:                                  # open trades keep their old size: capital x k, their own factor / k
+        m = meta(l)
+        m["dep"] = float(m.get("dep", 1.0)) / k
+        set_meta(l, m)
+    lev = sum(l.amount * px.get(l.symbol, l.avg_entry_price) for l in lots) / (eq + amt)
+    f["since"] = max(f["since"], max(int(x["time"]) for x in rows) - 2 * 86400 * 1000)
+    f["seen"] = [str(x["tranId"]) for x in rows if int(x["time"]) >= f["since"]]
+    f["total"] = float(f["total"]) + amt
+    state.put(db, "deposits", f, p.id, commit=False)
+    _save(db, p, st, commit=False)
+    db.commit()                                     # balance, sizing capital and "already counted" change together or not at all
+    book.log(f"[DEPOSIT] {len(new)} transfer(s) ${amt:+,.2f} counted (total ${f['total']:+,.2f}) | equity ${eq:,.2f} -> ${eq + amt:,.2f} | capital for new trades ${float(st.get('cap') or 0):,.2f} | open trades unchanged = {lev:.1f}x the money")
+    if amt < 0 and lev > 2:
+        book.log(f"[ALERT] after this withdrawal the open trades are {lev:.1f}x the money left -> liquidation risk, consider closing some")
+
+
 def guard(db, log=logger.info):
     """Runs every 20 s. Real portfolios only (paused ones too: their positions still need stops): finds fills of resting
     limit entries and protects them, finishes orders whose answer was lost, puts back missing stops, cancels resting entries of a
@@ -624,6 +675,7 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
     book.reconcile_real(px)
     if real:
         sync_funding(book, st)
+        sync_deposits(book, st, px)
         others = [l for p in _real_portfolios(db) if p.id != portfolio.id for l in Book(db, p, True, log).lots()]
         book.check_positions(px, others)
     for lot in book.lots(TRADE_KINDS):
@@ -768,7 +820,7 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
     for lot in book.lots(TRADE_KINDS):
         if lot.book == 1 and lot.symbol in sig["pyramid"] and not meta(lot).get("added") and lot.direction == "SHORT":
             mult = SAME_MULT if spot_group_same(db, lot.symbol, snap["base"][lot.symbol], snap["onb"][lot.symbol]) else 1.0
-            notional = cfg["size"] * mult * PYR_ADD * book_cap * bm
+            notional = cfg["size"] * mult * PYR_ADD * book_cap * bm * meta(lot).get("dep", 1.0)
             if cfg.get("max_part"):
                 notional = min(notional, cfg["max_part"] * snap["adv"].get(lot.symbol, 0))
             if notional >= max(cfg.get("min_order", 0), 1e-9):
@@ -783,18 +835,20 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
     W = {s: w * cfg["k"] for s, w in snap["W"].items()}
     for s, w in snap["F"].items():
         W[s] = W.get(s, 0.0) + w * cfg["flow_w"]
-    current = {l.symbol for l in book.lots("overlay")}
-    for sym in sorted(set(W) | current):
+    current = {l.symbol: (side_sign(l.direction), float(meta(l).get("dep", 1.0))) for l in book.lots("overlay")}
+    for sym in sorted(set(W) | set(current)):
         p_ = px.get(sym)
         if p_ is None:
             continue
-        tn = W.get(sym, 0.0) * bm * cap
+        side, dep = current.get(sym, (0.0, 1.0))
+        dep = dep if W.get(sym, 0.0) * side >= 0 else 1.0      # opened before a deposit: old size until closed; other direction = new trade
+        tn = W.get(sym, 0.0) * bm * cap * dep
         if cfg.get("max_part"):
             lim = 3 * cfg["max_part"] * snap["adv"].get(sym, 0)
             tn = np.sign(tn) * min(abs(tn), lim)
         if 0 < abs(tn) < cfg.get("min_order", 0) and sym not in current:
             continue
-        book.set_target(sym, "overlay", tn / p_, p_, OV_BAND * cap, "overlay rebalance")
+        book.set_target(sym, "overlay", tn / p_, p_, OV_BAND * cap * dep, "overlay rebalance")
 
     st["last_bar"] = str(t)
     _save(db, portfolio, st)
