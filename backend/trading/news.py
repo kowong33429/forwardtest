@@ -3,16 +3,21 @@
 once (a few minutes for Upbit) so old listings are never mistaken for new ones.
 
 events_in_bar(db, bar_open) -> list of dict(source, base, t) whose first event falls inside that 4h bar."""
+import json
+import os
 import re
 import time
 import logging
 import requests
 import pandas as pd
-from trading import state
+from trading import news_backup, state
 
 logger = logging.getLogger("News")
 UA = {"User-Agent": "Mozilla/5.0"}
 KEY = "news_first_events"
+MEMORY = "news_lists"       # market lists of the last round (news_backup)
+SEED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_seed.json")      # listings known to research up to 24 Dec 2026: never news again
+LAST = {}                   # reader -> "ok" or why it failed, for the round's log line
 
 
 def _json(url, retries=4):
@@ -36,18 +41,20 @@ def _json(url, retries=4):
 UPBIT = "https://api-manager.upbit.com/api/v1/announcements?os=web&page={p}&per_page=20&category=trade"
 
 
+def upbit_bases(title):
+    return re.findall(r"\(([A-Z0-9]+)\)", title) if "디지털 자산 추가" in title else []
+
+
 def upbit_events(all_pages=False):
     rows, p = [], 1
     while True:
-        d = _json(UPBIT.format(p=p))
+        d = _json(UPBIT.format(p=p), retries=4 if all_pages else 1)       # refused on this server: do not hold up the round
         if not d or "data" not in d:
             break
         d = d["data"]
         for n in d.get("notices", []):
-            if "디지털 자산 추가" not in n.get("title", ""):
-                continue
             t = pd.to_datetime(n["first_listed_at"], utc=True).tz_convert(None)
-            for base in re.findall(r"\(([A-Z0-9]+)\)", n["title"]):
+            for base in upbit_bases(n.get("title", "")):
                 rows.append((base, t))
         if not all_pages or p >= d.get("total_pages", p):
             break
@@ -63,6 +70,10 @@ _okx_title_bad = re.compile(r"perp|margin|equity|tokenized|x-perp", re.I)
 _okx_base = re.compile(r"(?:launch|list|Launches)\s+([A-Z0-9]{2,15})(?:/|\s|\(|$)")
 
 
+def okx_bases(title):
+    return [] if not _okx_title_ok.search(title) or _okx_title_bad.search(title) else _okx_base.findall(title)
+
+
 def okx_events(all_pages=False):
     rows = []
     for host in OKX_HOSTS:
@@ -74,11 +85,8 @@ def okx_events(all_pages=False):
             ok = True
             d = x["data"][0]
             for a in d.get("details", []):
-                title = a.get("title", "")
-                if not _okx_title_ok.search(title) or _okx_title_bad.search(title):
-                    continue
                 t = pd.to_datetime(int(a["pTime"]), unit="ms")
-                for base in _okx_base.findall(title):
+                for base in okx_bases(a.get("title", "")):
                     rows.append((base, t))
             if not all_pages or p >= int(d.get("totalPage", p)):
                 break
@@ -119,14 +127,23 @@ def coinbase_first_trade(pid, now):
 def refresh(db, now):
     """Update the first-event table for all three sources and return it: {source: {base: iso time | 'old'}}."""
     S = state.get(db, KEY, default={}) or {}
+    with open(SEED, encoding="utf-8") as f:
+        seeds = json.load(f)
+    memory = state.get(db, MEMORY, default={}) or {}
+    try:
+        more, status = news_backup.rows(memory, now, upbit_bases, okx_bases)
+    except Exception as e:                          # the old readers below must still work
+        logger.warning(f"news backup failed: {type(e).__name__}: {e}")
+        more, status = {}, {"backup readers": type(e).__name__}
+    LAST.clear()
+    LAST.update(status)
     for src, fn in (("upbit", upbit_events), ("okx", okx_events)):
-        known = S.get(src)
-        seed = known is None
-        known = known or {}
-        rows = fn(all_pages=seed)
-        if seed and not rows:
-            logger.warning(f"{src}: could not download history; will retry next tick")
-            continue
+        known = S.get(src) or {}
+        for base, t in seeds[src].items():
+            known.setdefault(base, t)
+        own = fn()
+        LAST[f"{src} notices (this server)"] = "ok" if own else "nothing read"
+        rows = own + more.get(src, [])
         for base, t in sorted(rows, key=lambda r: r[1]):
             if base not in known or (known[base] != "old" and pd.Timestamp(known[base]) > t):
                 known[base] = t.isoformat()
@@ -144,8 +161,14 @@ def refresh(db, now):
                 known[b] = t.isoformat()
             time.sleep(0.15)
         S["coinbase"] = known
-    state.put(db, KEY, S)
+    state.put(db, MEMORY, memory, commit=False)
+    state.put(db, KEY, S)                           # table and lists are saved together
     return S
+
+
+def summary():
+    bad = {k: v for k, v in LAST.items() if v != "ok"}
+    return f"{len(LAST) - len(bad)} of {len(LAST)} readers ok" + (f" | not read: {bad}" if bad else "")
 
 
 def events_in_bar(S, bar_open):

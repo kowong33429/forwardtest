@@ -316,6 +316,8 @@ def snapshot(db, symbols=None, log=print):
         F = flow_sleeve(P, onb).loc[t]
         sig = listing_signals(P, new, t)
         S = news.refresh(db, market.now()) if symbols is None else (state.get(db, news.KEY, default={}) or {})
+        if symbols is None:
+            log(f"[NEWS] {news.summary()}")
         ev = []
         for e in news.events_in_bar(S, t):
             sym = match_perp(e["base"], perps)

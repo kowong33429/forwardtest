@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import requests
 
-from trading import market, n2_sources, news, state, telegram_news as tg
+from trading import market, n2_sources, news, news_backup, state, telegram_news as tg
 
 logger = logging.getLogger("NewsStatus")
 KEY = "news_status"
@@ -41,29 +41,26 @@ class Unreadable(Exception):
 
 
 def _upbit():
-    """The notice page the bot reads. If it is refused, also say whether Upbit's official market API answers this server (a possible replacement)."""
+    """Same readers as the bot (news_backup): Telegram first, the official market list is enough to go on."""
     try:
-        if "data" not in _fetch(news.UPBIT.format(p=1)):
-            raise ValueError("answer without data")
+        posts = tg.posts(tg.UPBIT)
     except Exception as e:
         try:
-            api = f"works ({len(_fetch('https://api.upbit.com/v1/market/all'))} markets)"
+            return [], f"Telegram: {_why(e)}; using the market list ({len(news_backup._markets())} markets)"
         except Exception as e2:
-            api = _why(e2)
-        raise Unreadable(f"{_why(e)}; official market API: {api}")
-    return news.upbit_events(), None                # an empty first page is normal: it also holds other notices
+            raise Unreadable(f"Telegram: {_why(e)}; market list: {_why(e2)}")
+    return [(b, t) for t, text in posts for b in news.upbit_bases(text.split("\n")[0])], "read from Telegram"
 
 
 def _okx():
-    errors = []
-    for host in news.OKX_HOSTS:
+    try:
+        d = news_backup._first(news_backup.READERS, news_backup._reader)
+        return [(b, t) for t, title in d for b in news.okx_bases(title)], "complete list through Vercel"
+    except Exception as e:
         try:
-            if _fetch(f"{host}/api/v5/support/announcements?annType=announcements-new-listings&page=1").get("data"):
-                return news.okx_events(), f"main address failed, spare address works ({errors[0]})" if errors else None
-            errors.append("empty answer")
-        except Exception as e:
-            errors.append(_why(e))
-    raise Unreadable(" / ".join(errors))
+            return [], f"Vercel: {_why(e)}; using Telegram and the pair list ({len(news_backup._first(news_backup.OKX_PAIRS, news_backup._pairs))} coins)"
+        except Exception as e2:
+            raise Unreadable(f"Vercel: {_why(e)}; pair list: {_why(e2)}")
 
 
 def _coinbase():

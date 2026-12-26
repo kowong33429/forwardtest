@@ -36,7 +36,7 @@ class Web:
 
     def get(self, url, **kw):
         self.calls += 1
-        src = next(s for k, s in (("t.me/", "telegram"), ("api.upbit.com", "upbit_api"), ("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
+        src = next(s for k, s in (("t.me/", "telegram"), ("hnd1", "okx"), ("bom1", "okx2"), ("api.upbit.com", "upbit_api"), ("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
                                   ("bytick", "bybit"), ("binance.com", "binance"), ("bithumb", "bithumb")) if k in url)
         f = self.fail.get(src)
         if isinstance(f, Exception):
@@ -44,15 +44,21 @@ class Web:
         if f:
             return Resp({}, f)
         t = NOW - 3 * D
+        if "vercel" in url:
+            return Resp({"okx": dict(ok=True, pages=56, notices=[dict(t=(NOW - self.okx_age).isoformat() + "Z", title="OKX to list YNG (Young) for spot trading")])})
+        if "instruments" in url:
+            return Resp({"data": [dict(baseCcy="AAA", quoteCcy="USDT", listTime=ms(t)), dict(baseCcy="NEW", quoteCcy="USDT", listTime=ms(NOW + 5 * H))] + [dict(baseCcy=f"P{i}", quoteCcy="USDT", listTime=ms(t)) for i in range(250)]})
+        if src == "telegram" and "upbit_news" in url and self.posts:
+            r = Resp(None)
+            r.text = "".join(f'<div class="tgme_widget_message_wrap x"><div class="tgme_widget_message_text js">x({b}) KRW 마켓 디지털 자산 추가<br/>x</div><time datetime="{t_.isoformat()}+00:00" class="time">' for b, t_ in self.upbit)
+            return r
         if src == "telegram":
             r = Resp(None)
             r.text = '<div class="tgme_widget_message_wrap x"><div class="tgme_widget_message_text js">[거래] 디아(DIA) KRW 마켓<br/>x</div><time datetime="2026-12-23T06:50:01+00:00" class="time">' if self.posts else "<html>"
             return r
-        if "instruments" in url:
-            return Resp({"data": [dict(baseCcy="AAA", listTime=ms(t)), dict(baseCcy="NEW", listTime=ms(NOW + 5 * H))]})
         return Resp({
             "upbit": {"data": {"total_pages": 1, "notices": [dict(title=f"x({b}) 디지털 자산 추가", first_listed_at=t_.isoformat() + "+00:00") for b, t_ in self.upbit]}},
-            "upbit_api": [dict(market=f"KRW-{i}") for i in range(300)],
+            "upbit_api": [dict(market=f"KRW-{i}") for i in range(600)],
             "okx": {"data": [{"totalPage": "1", "details": [dict(title="OKX to list YNG (Young) for spot trading", pTime=ms(NOW - self.okx_age))]}]},
             "coinbase": [dict(id=f"C{i}-USD", base_currency=f"C{i}", quote_currency="USD", status="online") for i in range(150)],
             "kucoin": {"data": {"items": [dict(annTitle="Old Coin (AAA) Gets Listed on KuCoin!", cTime=ms(t))]}},
@@ -140,24 +146,30 @@ def test_traded_waiting_and_before_start(ns):
 
 
 @pre
-@pytest.mark.parametrize("src,fail,text", [("upbit", 403, "blocked"), ("coinbase", requests.Timeout(), "10 s"), ("coinbase", requests.ConnectionError(), "cannot connect"), ("upbit", 500, "HTTP 500")])
-def test_unreadable_source_is_a_problem(ns, src, fail, text):
+@pytest.mark.parametrize("fail,text", [(403, "blocked"), (requests.Timeout(), "10 s"), (requests.ConnectionError(), "cannot connect"), (500, "HTTP 500")])
+def test_unreadable_source_is_a_problem(ns, fail, text):
     assert ns.run()[0]["status"] == "ok"
-    ns.web.fail[src] = fail
+    ns.web.fail["coinbase"] = fail
     d, s, _ = ns.run()
     d, s, _ = ns.run()
-    assert d["status"] == "problem" and not s[src]["ok"] and text in s[src]["error"] and s[src]["fails"] == 2 and s[src]["last_ok"]
-    assert (s[src]["checks_ok"], s[src]["checks"]) == (1, 3) and sum(v["ok"] for v in s.values()) == 6
+    assert d["status"] == "problem" and not s["coinbase"]["ok"] and text in s["coinbase"]["error"] and s["coinbase"]["fails"] == 2 and s["coinbase"]["last_ok"]
+    assert (s["coinbase"]["checks_ok"], s["coinbase"]["checks"]) == (1, 3) and sum(v["ok"] for v in s.values()) == 6
     ns.web.fail.clear()
-    assert ns.run()[1][src]["fails"] == 0
+    assert ns.run()[1]["coinbase"]["fails"] == 0
 
 
 @pre
-def test_upbit_refused_shows_whether_the_official_api_works(ns):
-    ns.web.fail["upbit"] = 403
-    assert ns.run()[1]["upbit"]["error"] == "HTTP 403 (this server is blocked); official market API: works (300 markets)"
-    ns.web.fail["upbit_api"] = 403
-    assert ns.run()[1]["upbit"]["error"].count("blocked") == 2
+def test_upbit_and_okx_fall_back_before_they_are_a_problem(ns):
+    ns.web.fail["upbit"] = 403                                               # the notice page, as on the live server
+    d, s, _ = ns.run()
+    assert d["status"] == "ok" and s["upbit"]["note"] == "read from Telegram" and "Vercel" in s["okx"]["note"]
+    ns.web.fail["telegram"] = 403
+    ns.web.fail["okx"] = 403
+    d, s, _ = ns.run()
+    assert d["status"] == "ok" and "market list (600" in s["upbit"]["note"] and "complete list" in s["okx"]["note"], "Mumbai stands in for Tokyo"
+    ns.web.fail["okx2"] = ns.web.fail["upbit_api"] = 403
+    d, s, _ = ns.run()
+    assert d["status"] == "problem" and not s["upbit"]["ok"] and "market list" in s["upbit"]["error"]
 
 
 @pre
@@ -165,23 +177,13 @@ def test_backups_are_checked_but_never_a_problem(ns):
     d = ns.run()[0]
     b = {x["name"]: x for x in d["backups"]}
     assert len(b) == 11 and all(x["ok"] for x in b.values()), b
-    assert b["Upbit Telegram"]["detail"] == "1 posts, newest 23 Dec 06:50 UTC" and "1 announced ahead" in b["OKX pair list"]["detail"]
+    assert b["Upbit Telegram"]["detail"] == "3 posts, newest 26 Dec 05:30 UTC" and "1 announced ahead" in b["OKX pair list"]["detail"]
     ns.web.fail["telegram"] = 403
     d = ns.run()[0]
     assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Telegram" in x["name"]] == [False] * 4
     ns.web.fail.clear()
     ns.web.posts = False
     assert "no post was recognised" in ns.run()[0]["backups"][0]["detail"]
-
-
-@pre
-def test_okx_spare_address(ns):
-    ns.web.fail["okx"] = requests.ConnectionError()
-    _, s, _ = ns.run()
-    assert s["okx"]["ok"] and "spare address" in s["okx"]["note"]
-    ns.web.fail["okx2"] = 403
-    d, s, _ = ns.run()
-    assert d["status"] == "problem" and not s["okx"]["ok"]
 
 
 @pre
@@ -265,7 +267,7 @@ def test_icons_on_the_trade_page_and_todays_news(page, cfg):
 
 
 @pytest.mark.ui
-@pytest.mark.parametrize("region", ["sin1", "hkg1", "hnd1", "icn1", "bom1"])
+@pytest.mark.parametrize("region", ["hnd1", "bom1"])
 def test_notice_reader_takes_no_input_and_answers_even_when_an_exchange_does_not(cfg, region):
     r = requests.get(f"{cfg.web_url}/api/notices/{region}?url=https://example.com", timeout=40)
     assert r.status_code == 200

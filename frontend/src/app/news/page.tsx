@@ -125,7 +125,7 @@ export default function News() {
           </div>
           {(data.backups ?? []).length > 0 && (
             <details className="card" style={{ marginBottom: '1rem' }}>
-              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>แหล่งสำรองของ Upbit และ OKX (ลองอ่านอยู่ ยังไม่ใช้เทรด)</summary>
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>ที่อ่านข่าว Upbit และ OKX ทั้งหมด</summary>
               <ul style={{ listStyle: 'none', margin: '0.75rem 0 0', padding: 0 }}>
                 {(data.backups ?? []).map(b => (
                   <li key={b.name} data-backup={b.name} style={{ padding: '0.4rem 0', fontSize: '0.9rem' }}>
