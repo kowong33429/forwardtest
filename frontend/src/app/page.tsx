@@ -3,7 +3,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import LoadingSpinner from '../components/LoadingSpinner';
-import NewsSources, { NewsStatus } from '../components/NewsSources';
+import NewsSources, { NewsStatus, todaysNews } from '../components/NewsSources';
 import { useAuth } from '@/context/AuthContext';
 
 export default function Home() {
@@ -231,9 +231,19 @@ export default function Home() {
           </div>
         </div>
 
-        <section aria-label="แหล่งข่าว" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem', marginBottom: '1.5rem' }}>
-          <span style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>แหล่งข่าว</span>
+        <section aria-label="แหล่งข่าว" style={{ display: 'grid', gap: '0.75rem', marginBottom: '1.5rem' }}>
+          <span style={{ fontWeight: 600 }}>เชื่อมต่อแหล่งข่าวได้ไหม</span>
           {news ? <NewsSources sources={news.sources} /> : <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>{newsFailed ? '⚠️ เช็กไม่ได้ตอนนี้' : 'กำลังเช็ก...'}</span>}
+          {news && (() => {
+            const { matched, lost, broken } = todaysNews(news);
+            const names = (l: { base: string }[]) => l.map(x => x.base).join(', ');
+            return (
+              <div style={{ fontWeight: 600, color: matched.length ? 'var(--success)' : lost.length ? 'var(--danger)' : 'var(--text-main)' }}>
+                {matched.length ? `วันนี้มี ${matched.length} ข่าวเข้าเงื่อนไข: ${names(matched)}` : lost.length ? `วันนี้บอทพลาดข่าว: ${names(lost)}` : 'วันนี้ยังไม่พบข่าวเข้าเงื่อนไข'}
+                {broken.length > 0 && <span style={{ color: '#fbbf24', fontWeight: 400 }}> · {broken.map(s => s.name).join(', ')} ได้ข่าวไม่ครบ จึงอาจมีข่าวที่ไม่เห็น</span>}
+              </div>
+            );
+          })()}
           <Link href="/news" style={{ color: 'var(--accent)', fontSize: '0.9rem' }}>ดูข่าววันนี้ ➔</Link>
         </section>
 

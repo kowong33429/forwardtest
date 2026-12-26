@@ -3,13 +3,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import LoadingSpinner from '@/components/LoadingSpinner';
-import NewsSources, { NewsListing, NewsStatus, thaiTime } from '@/components/NewsSources';
+import NewsSources, { NewsListing, NewsStatus, thaiTime, todaysNews } from '@/components/NewsSources';
 import { useAuth } from '@/context/AuthContext';
 
 const GREEN = 'var(--success)', RED = 'var(--danger)', AMBER = '#fbbf24', GREY = 'var(--text-muted)';
-
-const thaiDay = (d: Date) => d.toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
-const MATCHED = ['traded', 'waiting', 'no_trade'];
 
 // one listing in plain words: icon, color, result, why
 const explain = (l: NewsListing): { icon: string; color: string; result: string; why: string } => {
@@ -79,12 +76,8 @@ export default function News() {
   if (!data && !error) return <LoadingSpinner text="กำลังอ่านข่าว..." />;
 
   const used = new Set((data?.sources ?? []).filter(s => s.used).map(s => s.id));
-  const broken = (data?.sources ?? []).filter(s => s.used && (!s.ok || s.quiet_days));
   const bot = (data?.listings ?? []).filter(l => used.has(l.source));
-  const day = thaiDay(new Date());
-  const today = bot.filter(l => thaiDay(new Date(l.time)) === day);
-  const matched = today.filter(l => MATCHED.includes(l.code));
-  const lost = today.filter(l => l.code === 'missed');
+  const { today, matched, lost, broken } = data ? todaysNews(data) : { today: [], matched: [], lost: [], broken: [] };
 
   const [icon, color, headline, hint] = matched.length
     ? ['✓', GREEN, `วันนี้มี ${matched.length} ข่าวเข้าเงื่อนไข`, matched.map(l => l.base).join(', ')]
@@ -120,7 +113,7 @@ export default function News() {
             <div style={{ fontWeight: 600, marginBottom: '0.75rem' }}>แหล่งข่าว</div>
             <NewsSources sources={data.sources} />
             {broken.map(s => <p key={s.id} style={{ color: s.ok ? AMBER : RED, fontSize: '0.85rem', margin: '0.75rem 0 0' }}>{s.name}: {s.ok ? `เชื่อมต่อได้ แต่ข่าวล่าสุดเก่า ${s.quiet_days} วัน อาจได้ข่าวไม่ครบ` : `เชื่อมต่อไม่ได้ (${s.error})`}</p>)}
-            <p style={{ color: GREY, fontSize: '0.8rem', margin: '0.75rem 0 0' }}>สีจาง = บอทยังไม่ใช้เทรด (เตรียมไว้สำหรับ N2)</p>
+            <p style={{ color: GREY, fontSize: '0.8rem', margin: '0.75rem 0 0' }}>✓ แปลว่าเชื่อมต่อได้เท่านั้น ไม่ได้แปลว่ามีข่าวเข้าเงื่อนไข</p>
           </div>
           <div className="card" style={{ marginBottom: '1rem' }}>
             <div style={{ fontWeight: 600, marginBottom: '0.5rem' }}>ข่าวจะเข้าเงื่อนไขเมื่อ</div>

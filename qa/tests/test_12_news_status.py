@@ -232,6 +232,8 @@ def test_icons_on_the_trade_page_and_todays_news(page, cfg):
     page.goto(cfg.web_url + "/")
     box = page.get_by_role("region", name="แหล่งข่าว")
     expect(box.locator("li[data-source]")).to_have_count(7, timeout=90000)
+    expect(box.get_by_text("บอทใช้เทรดอยู่")).to_be_visible()
+    expect(box.get_by_text(re.compile("^วันนี้(มี|ยัง|บอท)"))).to_be_visible()
     page.get_by_role("link", name=re.compile("ดูข่าววันนี้")).click()
     page.wait_for_url(re.compile(r"/news$"))
     expect(page.get_by_role("heading", name="ข่าว list เหรียญวันนี้")).to_be_visible(timeout=90000)
