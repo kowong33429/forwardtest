@@ -14,7 +14,7 @@ from database import SessionLocal, Portfolio
 import engine
 from services import mt5_service
 from algorithms import data_fetcher, v15_core
-from trading import market
+from trading import market, news_status
 from apscheduler.schedulers.background import BackgroundScheduler
 from auth import auth_router, get_current_admin
 from logger_setup import setup_logger, set_trace_id
@@ -220,6 +220,16 @@ def validate_algorithm_file(file_name: str):
     if not hasattr(module, "get_target_allocations") and getattr(module, "MODE", None) != "orders":
         raise HTTPException(status_code=400, detail=f"{file_name} has no get_target_allocations()")
 
+def run_news_check():
+    db = SessionLocal()
+    try:
+        news_status.get(db)
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"news check failed: {e}")
+    finally:
+        db.close()
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     
@@ -240,6 +250,7 @@ async def lifespan(app: FastAPI):
     # Dynamic schedulers based on algo_type
     scheduler.add_job(run_crypto_ticks, 'cron', hour='0,4,8,12,16,20', minute=0, second=20, timezone='UTC', misfire_grace_time=600)  # 20s after the 4h close so Binance has the bar
     scheduler.add_job(run_order_guard, 'interval', seconds=20, max_instances=1, coalesce=True)
+    scheduler.add_job(run_news_check, 'cron', minute=40, timezone='UTC', max_instances=1, coalesce=True)  # hourly history for the news status page, away from the 4h round
     # รันทุกวัน 18:30 New York (America/New_York จัดการ DST อัตโนมัติ)
     # - ฤดูร้อน (EDT, UTC-4): 18:30 EDT = 05:30 ไทย (ตลาดเปิดแล้ว 30 นาที)
     # - ฤดูหนาว (EST, UTC-5): 18:30 EST = 06:30 ไทย (ตลาดเปิดแล้ว 30 นาที)
@@ -493,6 +504,16 @@ def engine_health(db: Session = Depends(get_db)):
         elif last and '"status": "error"' in (last.logs_json or ""):
             problems.append({"portfolio_id": p.id, "problem": "last round failed", "last_round": str(since)})
     return JSONResponse(status_code=503 if problems else 200, content={"status": "error" if problems else "ok", "problems": problems})
+
+@app.get("/api/news/status")
+def get_news_status(db: Session = Depends(get_db)):
+    """Can this server read each listing-news source, and why did each recent listing lead to a trade or not (reused for 10 minutes)."""
+    return news_status.get(db)
+
+@app.post("/api/news/check")
+def check_news_now(admin: str = Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Read all sources again now (at most once a minute)."""
+    return news_status.get(db, max_age=60)
 
 @app.head("/api/ping", include_in_schema=False)  # UptimeRobot checks with HEAD
 @app.get("/api/ping")

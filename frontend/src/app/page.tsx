@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import LoadingSpinner from '../components/LoadingSpinner';
+import NewsSources, { NewsStatus } from '../components/NewsSources';
 import { useAuth } from '@/context/AuthContext';
 
 export default function Home() {
@@ -13,6 +14,8 @@ export default function Home() {
   const [prices, setPrices] = useState<any[]>([]);
   // Binance mark prices of held crypto futures; age = seconds since Binance last answered
   const [futures, setFutures] = useState<{ px: Record<string, number>; age: number | null } | null>(null);
+  const [news, setNews] = useState<NewsStatus | null>(null);
+  const [newsFailed, setNewsFailed] = useState(false);
   const { token, logout } = useAuth();
   const router = useRouter();
 
@@ -60,15 +63,30 @@ export default function Home() {
     }
   };
 
+  const fetchNews = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/news/status`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setNews(await res.json());
+      setNewsFailed(false);
+    } catch (e) {
+      console.warn("Error fetching news status:", e);
+      setNewsFailed(true);
+    }
+  };
+
   useEffect(() => {
     fetchPortfolios();
     fetchPrices();
+    fetchNews();
     // Increased interval for mobile performance
     const portInterval = setInterval(fetchPortfolios, 15000);
     const priceInterval = setInterval(fetchPrices, 10000);
+    const newsInterval = setInterval(fetchNews, 600000);
     return () => {
       clearInterval(portInterval);
       clearInterval(priceInterval);
+      clearInterval(newsInterval);
     };
   }, []);
 
@@ -212,6 +230,12 @@ export default function Home() {
             </button>
           </div>
         </div>
+
+        <section aria-label="แหล่งข่าว" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem', marginBottom: '1.5rem' }}>
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>แหล่งข่าว</span>
+          {news ? <NewsSources sources={news.sources} /> : <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>{newsFailed ? '⚠️ เช็กไม่ได้ตอนนี้' : 'กำลังเช็ก...'}</span>}
+          <Link href="/news" style={{ color: 'var(--accent)', fontSize: '0.9rem' }}>ดูข่าววันนี้ ➔</Link>
+        </section>
 
         <div className="dashboard-grid grid grid-cols-1 xl:grid-cols-2 gap-8">
           {displayPortfolios.length === 0 ? (
