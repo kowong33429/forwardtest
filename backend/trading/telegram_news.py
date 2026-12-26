@@ -9,6 +9,7 @@ import requests
 
 UA = {"User-Agent": "Mozilla/5.0"}
 UPBIT, OKX_EN, OKX_CN = "upbit_news", "OKXAnnouncements", "OKXAnnouncements_CN"
+FEED = "NewListingsFeed"      # a private feed of all exchanges' listings, not an official channel
 
 
 def posts(channel):

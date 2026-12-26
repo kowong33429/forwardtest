@@ -164,11 +164,11 @@ def test_upbit_refused_shows_whether_the_official_api_works(ns):
 def test_backups_are_checked_but_never_a_problem(ns):
     d = ns.run()[0]
     b = {x["name"]: x for x in d["backups"]}
-    assert len(b) == 7 and all(x["ok"] for x in b.values()), b
+    assert len(b) == 11 and all(x["ok"] for x in b.values()), b
     assert b["Upbit Telegram"]["detail"] == "1 posts, newest 23 Dec 06:50 UTC" and "1 announced ahead" in b["OKX pair list"]["detail"]
     ns.web.fail["telegram"] = 403
     d = ns.run()[0]
-    assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Telegram" in x["name"]] == [False] * 3
+    assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Telegram" in x["name"]] == [False] * 4
     ns.web.fail.clear()
     ns.web.posts = False
     assert "no post was recognised" in ns.run()[0]["backups"][0]["detail"]
