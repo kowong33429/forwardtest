@@ -264,6 +264,17 @@ def test_icons_on_the_trade_page_and_todays_news(page, cfg):
     assert not errors, errors
 
 
+@pytest.mark.ui
+@pytest.mark.parametrize("region", ["sin1", "hkg1", "hnd1", "icn1", "bom1"])
+def test_notice_reader_takes_no_input_and_answers_even_when_an_exchange_does_not(cfg, region):
+    r = requests.get(f"{cfg.web_url}/api/notices/{region}?url=https://example.com", timeout=40)
+    assert r.status_code == 200
+    d = r.json()
+    assert d["asked"] == region and "example" not in r.text
+    for x in (d["okx"], d["upbit"]):
+        assert x["ok"] == bool(x["notices"]) and (x["ok"] or x["error"])
+
+
 def _status(listings, bad=(), quiet=()):
     now = pd.Timestamp.utcnow().tz_localize(None).isoformat() + "Z"
     src = [dict(id=i, name=i.upper(), used=i in ("upbit", "okx", "coinbase"), ok=i not in bad, error="HTTP 403" if i in bad else None, note=None, fails=0, last_ok=None, checks_ok=1, checks=1,

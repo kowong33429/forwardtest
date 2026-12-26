@@ -231,20 +231,37 @@ export default function Home() {
           </div>
         </div>
 
-        <section aria-label="แหล่งข่าว" style={{ display: 'grid', gap: '0.75rem', marginBottom: '1.5rem' }}>
-          <span style={{ fontWeight: 600 }}>เชื่อมต่อแหล่งข่าวได้ไหม</span>
-          {news ? <NewsSources sources={news.sources} /> : <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>{newsFailed ? '⚠️ เช็กไม่ได้ตอนนี้' : 'กำลังเช็ก...'}</span>}
-          {news && (() => {
-            const { matched, lost, broken } = todaysNews(news);
-            const names = (l: { base: string }[]) => l.map(x => x.base).join(', ');
+        <section aria-label="แหล่งข่าว" style={{ background: 'var(--panel-bg)', border: '1px solid var(--border)', borderRadius: '16px', padding: '1.25rem 1.5rem', marginBottom: '2rem' }}>
+          {(() => {
+            const x = news ? todaysNews(news) : null;
+            const names = (l: { base: string }[]) => l.map(n => n.base).join(', ');
+            const [color, text] = !x ? ['var(--text-muted)', newsFailed ? 'เช็กข่าวไม่ได้ตอนนี้' : 'กำลังเช็กข่าว...']
+              : x.matched.length ? ['var(--success)', `วันนี้มี ${x.matched.length} ข่าวเข้าเงื่อนไข: ${names(x.matched)}`]
+              : x.lost.length ? ['var(--danger)', `วันนี้บอทพลาดข่าว: ${names(x.lost)}`]
+              : ['var(--text-muted)', 'วันนี้ยังไม่พบข่าวเข้าเงื่อนไข'];
             return (
-              <div style={{ fontWeight: 600, color: matched.length ? 'var(--success)' : lost.length ? 'var(--danger)' : 'var(--text-main)' }}>
-                {matched.length ? `วันนี้มี ${matched.length} ข่าวเข้าเงื่อนไข: ${names(matched)}` : lost.length ? `วันนี้บอทพลาดข่าว: ${names(lost)}` : 'วันนี้ยังไม่พบข่าวเข้าเงื่อนไข'}
-                {broken.length > 0 && <span style={{ color: '#fbbf24', fontWeight: 400 }}> · {broken.map(s => s.name).join(', ')} ได้ข่าวไม่ครบ จึงอาจมีข่าวที่ไม่เห็น</span>}
-              </div>
+              <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+                  <div>
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>ข่าว list เหรียญ</div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', fontSize: '1.1rem', fontWeight: 600 }}>
+                      <span aria-hidden="true" style={{ width: '0.6rem', height: '0.6rem', borderRadius: '50%', background: color, flex: 'none' }} />
+                      <span>{text}</span>
+                    </div>
+                  </div>
+                  <Link href="/news" style={{ border: '1px solid var(--border)', borderRadius: '8px', padding: '0.5rem 1rem', fontSize: '0.9rem', fontWeight: 600, whiteSpace: 'nowrap' }}>ดูข่าววันนี้ ➔</Link>
+                </div>
+                {news && (
+                  <div style={{ borderTop: '1px solid var(--border)', marginTop: '1rem', paddingTop: '1rem' }}>
+                    <NewsSources sources={news.sources} />
+                  </div>
+                )}
+                {x && x.broken.length > 0 && (
+                  <div role="alert" style={{ color: '#fbbf24', fontSize: '0.85rem', marginTop: '1rem' }}>⚠️ {x.broken.map(s => s.ok ? `${s.name} ได้ข่าวไม่ครบ` : `${s.name} อ่านไม่ได้`).join(' · ')} จึงอาจมีข่าวที่บอทไม่เห็น</div>
+                )}
+              </>
             );
           })()}
-          <Link href="/news" style={{ color: 'var(--accent)', fontSize: '0.9rem' }}>ดูข่าววันนี้ ➔</Link>
         </section>
 
         <div className="dashboard-grid grid grid-cols-1 xl:grid-cols-2 gap-8">
