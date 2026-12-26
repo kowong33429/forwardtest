@@ -30,12 +30,12 @@ def ms(t):
 class Web:
     """Fake exchanges. fail[source] = exception or HTTP code."""
     def __init__(self):
-        self.fail, self.calls = {}, 0
+        self.fail, self.calls, self.okx_age = {}, 0, 3 * D
         self.upbit = [("AAA", NOW - 9 * H), ("NOPERP", NOW - 2 * D), ("GONE", NOW - 5 * D)]
 
     def get(self, url, **kw):
         self.calls += 1
-        src = next(s for k, s in (("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
+        src = next(s for k, s in (("api.upbit.com", "upbit_api"), ("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
                                   ("bytick", "bybit"), ("binance.com", "binance"), ("bithumb", "bithumb")) if k in url)
         f = self.fail.get(src)
         if isinstance(f, Exception):
@@ -45,7 +45,8 @@ class Web:
         t = NOW - 3 * D
         return Resp({
             "upbit": {"data": {"total_pages": 1, "notices": [dict(title=f"x({b}) 디지털 자산 추가", first_listed_at=t_.isoformat() + "+00:00") for b, t_ in self.upbit]}},
-            "okx": {"data": [{"totalPage": "1", "details": [dict(title="OKX to list YNG (Young) for spot trading", pTime=ms(t))]}]},
+            "upbit_api": [dict(market=f"KRW-{i}") for i in range(300)],
+            "okx": {"data": [{"totalPage": "1", "details": [dict(title="OKX to list YNG (Young) for spot trading", pTime=ms(NOW - self.okx_age))]}]},
             "coinbase": [dict(id=f"C{i}-USD", base_currency=f"C{i}", quote_currency="USD", status="online") for i in range(150)],
             "kucoin": {"data": {"items": [dict(annTitle="Old Coin (AAA) Gets Listed on KuCoin!", cTime=ms(t))]}},
             "bybit": {"result": {"list": [dict(title="New Listing: AAA/USDT", tags=["Spot Listings"], publishTime=ms(t))]}},
@@ -145,6 +146,14 @@ def test_unreadable_source_is_a_problem(ns, src, fail, text):
 
 
 @pre
+def test_upbit_refused_shows_whether_the_official_api_works(ns):
+    ns.web.fail["upbit"] = 403
+    assert ns.run()[1]["upbit"]["error"] == "HTTP 403 (this server is blocked); official market API: works (300 markets)"
+    ns.web.fail["upbit_api"] = 403
+    assert ns.run()[1]["upbit"]["error"].count("blocked") == 2
+
+
+@pre
 def test_okx_spare_address(ns):
     ns.web.fail["okx"] = requests.ConnectionError()
     _, s, _ = ns.run()
@@ -152,6 +161,16 @@ def test_okx_spare_address(ns):
     ns.web.fail["okx2"] = 403
     d, s, _ = ns.run()
     assert d["status"] == "problem" and not s["okx"]["ok"]
+
+
+@pre
+def test_answers_but_with_an_old_list_is_a_problem(ns):
+    assert ns.run()[1]["okx"]["quiet_days"] is None
+    ns.table["okx"] = {"YNG": (NOW - 169 * D).isoformat()}
+    ns.state.put(ns.db, "news_first_events", ns.table)
+    ns.web.okx_age = 169 * D
+    d, s, _ = ns.run()
+    assert s["okx"]["ok"] and s["okx"]["quiet_days"] == 169 and d["status"] == "problem"
 
 
 @pre
@@ -222,10 +241,10 @@ def test_icons_on_the_trade_page_and_todays_news(page, cfg):
     assert not errors, errors
 
 
-def _status(listings, bad=()):
+def _status(listings, bad=(), quiet=()):
     now = pd.Timestamp.utcnow().tz_localize(None).isoformat() + "Z"
     src = [dict(id=i, name=i.upper(), used=i in ("upbit", "okx", "coinbase"), ok=i not in bad, error="HTTP 403" if i in bad else None, note=None, fails=0, last_ok=None, checks_ok=1, checks=1,
-                latest=None, bot_coins=1, missed=[]) for i in ("upbit", "okx", "coinbase", "kucoin", "bybit", "binance", "bithumb")]
+                latest=None, bot_coins=1, missed=[], quiet_days=169 if i in quiet else None) for i in ("upbit", "okx", "coinbase", "kucoin", "bybit", "binance", "bithumb")]
     return dict(status="ok", checked=now, days=21, sources=src, binance_error=None,
                 listings=[dict(source=s, source_name=s.upper(), base=b, time=now, code=c, symbol=b + "USDT", days_on_binance=1, portfolios=["P"]) for s, b, c in listings])
 
@@ -240,5 +259,9 @@ def test_headline_of_today(page, cfg, listings, bad, text):
     page.route("**/api/news/status", lambda r: r.fulfill(json=_status(listings, bad)))
     page.goto(cfg.web_url + "/news")
     expect(page.get_by_role("status")).to_contain_text(text)
+    page.unroute("**/api/news/status")
+    page.route("**/api/news/status", lambda r: r.fulfill(json=_status(listings, bad, ("okx",))))
+    page.reload()
+    expect(page.get_by_text("OKX: เชื่อมต่อได้ แต่ข่าวล่าสุดเก่า 169 วัน")).to_be_visible()
     for s in bad:
         assert page.locator(f"li[data-source={s}]").get_attribute("data-ok") == "false"

@@ -18,6 +18,8 @@ DAYS = 21                 # listings shown
 KEEP = 48                 # checks remembered per source
 MAX_AGE = 600             # seconds a result is reused: visitors cannot make this server hammer the exchanges
 N2_MIN_AGE = 10
+# longest normal silence in days. Longer = the page answers but not with everything: OKX shows this server a regional list (found 26 Dec 2026)
+QUIET_DAYS = {"upbit": 60, "okx": 60, "kucoin": 30, "bybit": 60, "binance": 60}
 _lock = threading.Lock()
 _cache = {"t": 0.0, "data": None}
 
@@ -34,9 +36,21 @@ def _parsed(rows, what):
     return rows
 
 
+class Unreadable(Exception):
+    """Its text is already a short reason."""
+
+
 def _upbit():
-    if "data" not in _fetch(news.UPBIT.format(p=1)):
-        raise ValueError("answer without data")
+    """The notice page the bot reads. If it is refused, also say whether Upbit's official market API answers this server (a possible replacement)."""
+    try:
+        if "data" not in _fetch(news.UPBIT.format(p=1)):
+            raise ValueError("answer without data")
+    except Exception as e:
+        try:
+            api = f"works ({len(_fetch('https://api.upbit.com/v1/market/all'))} markets)"
+        except Exception as e2:
+            api = _why(e2)
+        raise Unreadable(f"{_why(e)}; official market API: {api}")
     return news.upbit_events(), None                # an empty first page is normal: it also holds other notices
 
 
@@ -49,7 +63,7 @@ def _okx():
             errors.append("empty answer")
         except Exception as e:
             errors.append(_why(e))
-    raise RuntimeError(" / ".join(errors))
+    raise Unreadable(" / ".join(errors))
 
 
 def _coinbase():
@@ -72,6 +86,8 @@ SOURCES = {   # id: (name, traded by the bot now?, reader -> (rows, note))
 
 def _why(e):
     """Short reason without the full URL."""
+    if isinstance(e, Unreadable):
+        return str(e)
     r = getattr(e, "response", None)
     if r is not None:
         return f"HTTP {r.status_code}" + (" (this server is blocked)" if r.status_code in (403, 451) else "")
@@ -164,12 +180,13 @@ def _build(db):
                 code, sym, age, names = explain(db, src, b, t, now, perps, started)
                 listings.append(dict(source=src, source_name=name, base=b, time=_iso(t), code="missed" if b in missed else code, symbol=sym, days_on_binance=age, portfolios=names))
         last = max(events.values(), default=None)
+        quiet = (now - last).days if r["ok"] and last is not None and src in QUIET_DAYS and (now - last).days > QUIET_DAYS[src] else None
         sources.append(dict(id=src, name=name, used=used, ok=r["ok"], error=r["error"], note=r["note"], ms=r["ms"], fails=h["fails"], last_ok=h.get("last_ok"),
                             checks_ok=sum(h["checks"]), checks=len(h["checks"]), latest=_iso(last) if last is not None else None,
-                            bot_coins=len(stored) if used and stored is not None else None, missed=missed))
+                            bot_coins=len(stored) if used and stored is not None else None, missed=missed, quiet_days=quiet))
     state.put(db, KEY, hist)
     listings.sort(key=lambda x: x["time"], reverse=True)
-    bad = [s["name"] for s in sources if s["used"] and (not s["ok"] or s["missed"])]
+    bad = [s["name"] for s in sources if s["used"] and (not s["ok"] or s["missed"] or s["quiet_days"])]
     if bad:
         logger.warning(f"news sources of the bot with a problem: {', '.join(bad)}")
     return dict(status="problem" if bad else "ok", checked=_iso(now), days=DAYS, sources=sources, listings=listings, binance_error=perps_error)

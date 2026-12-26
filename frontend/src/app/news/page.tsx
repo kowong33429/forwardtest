@@ -79,7 +79,7 @@ export default function News() {
   if (!data && !error) return <LoadingSpinner text="กำลังอ่านข่าว..." />;
 
   const used = new Set((data?.sources ?? []).filter(s => s.used).map(s => s.id));
-  const broken = (data?.sources ?? []).filter(s => s.used && !s.ok);
+  const broken = (data?.sources ?? []).filter(s => s.used && (!s.ok || s.quiet_days));
   const bot = (data?.listings ?? []).filter(l => used.has(l.source));
   const day = thaiDay(new Date());
   const today = bot.filter(l => thaiDay(new Date(l.time)) === day);
@@ -91,7 +91,7 @@ export default function News() {
     : lost.length
       ? ['!', RED, 'วันนี้บอทพลาดข่าว', lost.map(l => l.base).join(', ')]
       : broken.length
-        ? ['!', RED, 'วันนี้ยังบอกไม่ได้แน่ชัด', `เชื่อมต่อ ${broken.map(s => s.name).join(', ')} ไม่ได้ อาจมีข่าวที่ไม่เห็น`]
+        ? ['!', RED, 'วันนี้ยังบอกไม่ได้แน่ชัด', `${broken.map(s => s.ok ? `${s.name} ได้ข่าวไม่ครบ` : `เชื่อมต่อ ${s.name} ไม่ได้`).join(' · ')} อาจมีข่าวที่ไม่เห็น`]
         : ['–', GREY, 'วันนี้ยังไม่มีข่าวเข้าเงื่อนไข', today.length ? `มีข่าวใหม่ ${today.length} ข่าว แต่ไม่เข้าเงื่อนไข` : 'ยังไม่มีข่าว list ใหม่จากแหล่งที่บอทใช้'];
 
   return (
@@ -119,6 +119,7 @@ export default function News() {
           <div className="card" style={{ marginBottom: '1rem' }}>
             <div style={{ fontWeight: 600, marginBottom: '0.75rem' }}>แหล่งข่าว</div>
             <NewsSources sources={data.sources} />
+            {broken.map(s => <p key={s.id} style={{ color: s.ok ? AMBER : RED, fontSize: '0.85rem', margin: '0.75rem 0 0' }}>{s.name}: {s.ok ? `เชื่อมต่อได้ แต่ข่าวล่าสุดเก่า ${s.quiet_days} วัน อาจได้ข่าวไม่ครบ` : `เชื่อมต่อไม่ได้ (${s.error})`}</p>)}
             <p style={{ color: GREY, fontSize: '0.8rem', margin: '0.75rem 0 0' }}>สีจาง = บอทยังไม่ใช้เทรด (เตรียมไว้สำหรับ N2)</p>
           </div>
           <div className="card" style={{ marginBottom: '1rem' }}>
