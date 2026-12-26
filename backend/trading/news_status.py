@@ -86,27 +86,16 @@ def _tg(channel):
     return f"{len(p)} posts, newest {max(t for t, _ in p):%d %b %H:%M} UTC"
 
 
-def _okx_notices(host, lang=None):
-    """How much of the notice list this address shows this server (complete = about 56 pages in Dec 2026, newest a few days old)."""
-    r = requests.get(f"{host}/api/v5/support/announcements?annType=announcements-new-listings&page=1", headers={**news.UA, **({"Accept-Language": lang} if lang else {})}, timeout=10)
-    r.raise_for_status()
-    d = r.json()["data"][0]
-    return f"{d['totalPage']} pages, newest {max(pd.to_datetime(int(a['pTime']), unit='ms') for a in d['details']):%d %b %Y}"
+def _vercel(url):
+    n = news_backup._reader(url)
+    return f"complete list, newest notice {max(t for t, _ in n):%d %b %Y}"
 
 
-def _okx_pairs(host):
-    d = [x for x in _fetch(f"{host}/api/v5/public/instruments?instType=SPOT")["data"] if x.get("listTime")]
-    now = market.now()
-    old = [t for t in (pd.to_datetime(int(x["listTime"]), unit="ms") for x in d) if t <= now]
-    return f"{len({x['baseCcy'] for x in d})} coins, newest {max(old):%d %b %Y}, {len(d) - len(old)} announced ahead"
-
-
-# possible replacements for a source this server cannot read fully; checked and shown, not traded from
-BACKUPS = [("upbit", "Upbit Telegram", lambda: _tg(tg.UPBIT)), ("upbit", "Upbit market list", lambda: f"{len(_fetch('https://api.upbit.com/v1/market/all'))} markets"),
-           ("okx", "OKX Telegram", lambda: _tg(tg.OKX_EN)), ("okx", "OKX Telegram (Chinese)", lambda: _tg(tg.OKX_CN)), ("okx", "New Listings Feed Telegram (not OKX's own)", lambda: _tg(tg.FEED)),
-           ("okx", "OKX notices, main address", lambda: _okx_notices(news.OKX_HOSTS[0])), ("okx", "OKX notices, main address in Chinese", lambda: _okx_notices(news.OKX_HOSTS[0], "zh-CN")),
-           ("okx", "OKX notices, API address", lambda: _okx_notices("https://openapi.okx.com")), ("okx", "OKX notices, spare address", lambda: _okx_notices(news.OKX_HOSTS[1])),
-           ("okx", "OKX pair list", lambda: _okx_pairs(news.OKX_HOSTS[0])), ("okx", "OKX pair list, spare address", lambda: _okx_pairs(news.OKX_HOSTS[1]))]
+# every reader of Upbit and OKX the bot uses (news_backup), in order: main first, then what stands in for it
+BACKUPS = [("upbit", "Upbit: Telegram (main)", lambda: _tg(tg.UPBIT)), ("upbit", "Upbit: market list (backup)", lambda: f"{len(news_backup._markets())} markets"),
+           ("okx", "OKX: Vercel Tokyo (main)", lambda: _vercel(news_backup.READERS[0])), ("okx", "OKX: Vercel Mumbai (if Tokyo fails)", lambda: _vercel(news_backup.READERS[1])),
+           ("okx", "OKX: Telegram (backup)", lambda: _tg(tg.OKX_EN)), ("okx", "OKX: Telegram, Chinese (backup)", lambda: _tg(tg.OKX_CN)),
+           ("okx", "OKX: pair list (backup)", lambda: f"{len(news_backup._first(news_backup.OKX_PAIRS, news_backup._pairs))} coins")]
 
 
 def _backup(b):

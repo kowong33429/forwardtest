@@ -173,14 +173,15 @@ def test_upbit_and_okx_fall_back_before_they_are_a_problem(ns):
 
 
 @pre
-def test_backups_are_checked_but_never_a_problem(ns):
+def test_every_reader_of_the_bot_is_shown(ns):
     d = ns.run()[0]
     b = {x["name"]: x for x in d["backups"]}
-    assert len(b) == 11 and all(x["ok"] for x in b.values()), b
-    assert b["Upbit Telegram"]["detail"] == "3 posts, newest 26 Dec 05:30 UTC" and "1 announced ahead" in b["OKX pair list"]["detail"]
-    ns.web.fail["telegram"] = 403
+    assert len(b) == 7 and all(x["ok"] for x in b.values()), b
+    assert "complete list" in b["OKX: Vercel Tokyo (main)"]["detail"] and "OKX: Vercel Mumbai (if Tokyo fails)" in b
+    assert b["Upbit: Telegram (main)"]["detail"] == "3 posts, newest 26 Dec 05:30 UTC"
+    ns.web.fail["okx"] = 403                                                 # Tokyo down: shown, but Mumbai stands in
     d = ns.run()[0]
-    assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Telegram" in x["name"]] == [False] * 4
+    assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Vercel" in x["name"]] == [False, True]
     ns.web.fail.clear()
     ns.web.posts = False
     assert "no post was recognised" in ns.run()[0]["backups"][0]["detail"]
