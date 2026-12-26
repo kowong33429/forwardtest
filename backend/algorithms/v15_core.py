@@ -24,7 +24,8 @@ import time
 import numpy as np
 import pandas as pd
 
-from trading import market, news, state
+from algorithms import n2_core
+from trading import market, n2_sources, news, state
 from trading import binance_futures as bf
 from trading.lots import Book, meta, set_meta, side_sign
 
@@ -51,6 +52,8 @@ V15 = dict(name="V15", size=0.12, k=1.0, flow_w=0.25, max_hold=126, brake=[(0.10
 SMALL_V10 = dict(name="SMALL V10", size=0.24, k=2.0, flow_w=0.5, max_hold=168, brake=[(0.35, 0.5), (0.50, 0.0)], kill=None,
                  rebase="W", confident=dict(news=4.0, listing=2.0, reshort=2.0, lvol=20.09050843586876, prem=-0.00111325),
                  max_gross=3.0, max_part=0.02 / 3, wealth=[(20000.0, 0.75), (100000.0, 0.5)], min_order=5.0)
+# 50 + 50 (research e508-e511): SMALL v10 sized from half of the wallet, N2 from the other half; every V10 rule is the same
+MIX_50_50 = dict(SMALL_V10, name="50 + 50", alloc=0.5, n2=n2_core.N2)
 
 
 # =====================================================================================================================
@@ -274,7 +277,27 @@ _SIG_LOCK = threading.Lock()
 
 def _held_symbols(db):
     from database import FuturesPosition
-    return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.isnot(None)).all()}
+    return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.isnot(None),
+                                                                     FuturesPosition.lot_kind.notin_(n2_core.KINDS)).all()}      # N2's coins must not change V10's lists
+
+
+def _n2_symbols(db):
+    from database import FuturesPosition
+    return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.in_(n2_core.KINDS)).all()}
+
+
+def n2_events(db, S, perps, t, log):
+    """Listings of all 7 exchanges in the last bars, for N2. A problem here never stops V10."""
+    out = []
+    try:
+        for e in n2_sources.recent(S, n2_sources.refresh(db, market.now(), log), t, n2_core.CATCH_UP):
+            sym = match_perp(e["base"], perps)
+            if sym and sym != n2_core.BTC:
+                out.append(dict(e, sym=sym, age=(e["t"] - perps[sym]["onboard"]).days))
+    except Exception as e:
+        db.rollback()
+        log(f"[N2] [ALERT] listing news not read: {type(e).__name__}: {e}")
+    return out
 
 
 def match_perp(base, perps):                                                 # tools/events.match_perp
@@ -328,10 +351,21 @@ def snapshot(db, symbols=None, log=print):
             ev.append(dict(e, sym=sym))
         adv = (P["qvol"].rolling(18, min_periods=1).mean() * 6).loc[t]
         lvol = np.log(P["qvol"].iloc[-6:].sum(min_count=1) + 1)
+        n2ev = n2_events(db, S, perps, t, log) if symbols is None else []
         close_t = {sym: float(df["close"].iloc[-1]) for sym, df in market.STORE.data.items() if sym in P["close"].columns and len(df) and df.index[-1] == t}
         data = dict(bar=t, ok=bool(ok), close=close_t, W={k: float(v) for k, v in W[W.abs() > 1e-9].items()},
                     F={k: float(v) for k, v in F[F.abs() > 1e-9].items()}, sig=sig, news=ev, adv={k: float(v) for k, v in adv.items()}, lvol={k: float(v) for k, v in lvol.items()}, onb=onb,
                     bars={s: market.STORE.data[s] for s in syms if s in market.STORE.data}, base={s: perps[s]["base"] for s in perps})
+        if symbols is None:                         # bars and prices of N2's coins, beside (not in) the panel V10 ranks on
+            for s in (_n2_symbols(db) | {e["sym"] for e in n2ev}) - set(syms):
+                if s in perps:
+                    market.STORE.ensure(s, bars=200, cut=cut)
+                    df = market.STORE.data.get(s)
+                    if df is not None and len(df):
+                        data["bars"][s] = df
+                        if df.index[-1] == t:
+                            data["close"][s] = float(df["close"].iloc[-1])
+        data["n2"] = n2ev
         del P
         import gc; gc.collect()
         if symbols is None:
@@ -362,7 +396,7 @@ def _period_keys(t):
     return f"{t.year}-{t.month:02d}", f"{iso[0]}-W{iso[1]:02d}"
 
 
-def _process_bars(book, lot, bars, last_bar, upto, real, log):
+def _process_bars(book, lot, bars, last_bar, upto, real, log, trail=True):
     """Paper: intrabar stop / take-profit per bar, then trailing + bars-held at the close (tbt.run order).
     Real: the exchange handles SL/TP; we only update bars held and the trailing stop (moving the exchange order)."""
     m = meta(lot)
@@ -392,7 +426,7 @@ def _process_bars(book, lot, bars, last_bar, upto, real, log):
             m["best"] = max(float(m.get("best", b.close)), b.close)
             ns = m["best"] * (1 - TRAIL)
         new_sl = ns if lot.sl is None else (min(lot.sl, ns) if s < 0 else max(lot.sl, ns))
-        if lot.sl is None or abs(new_sl - lot.sl) > 1e-12:
+        if trail and (lot.sl is None or abs(new_sl - lot.sl) > 1e-12):
             if real and lot.sl is not None and abs(new_sl / lot.sl - 1) < 0.001:
                 pass                      # avoid churning the exchange order for < 0.1% moves
             else:
@@ -406,7 +440,7 @@ def _process_bars(book, lot, bars, last_bar, upto, real, log):
 
 
 _PLOCKS, _PLOCKS_GUARD = {}, threading.Lock()
-ORDER_FILES = ("v15.py", "small_v10.py")
+ORDER_FILES = ("v15.py", "small_v10.py", "mix_50_50.py")
 
 
 def _plock(pid):
@@ -685,6 +719,9 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
         last = m.get("last_bar") or st.get("last_bar")
         if _process_bars(book, lot, snap["bars"].get(lot.symbol), last, t, real, log):
             m = meta(lot); m["last_bar"] = str(t); set_meta(lot, m)
+    for lot in book.lots(n2_core.KIND):             # N2: fixed stop and target, no trailing
+        if _process_bars(book, lot, snap["bars"].get(lot.symbol), meta(lot).get("last_bar"), t, real, log, trail=False):
+            m = meta(lot); m["last_bar"] = str(t); set_meta(lot, m)
     db.commit()
 
     if st.get("last_bar") == str(t):                # this bar was traded already (manual tick): never enter the same signals twice
@@ -719,6 +756,20 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
         _save(db, portfolio, st)
         db.commit()
         return summary
+
+    total, alloc = cap, cfg.get("alloc", 1.0)       # share of the wallet V10 sizes from (brake and wealth steps look at all of it)
+    old = float(st.get("alloc", 1.0))
+    if old != alloc:                                # strategy changed with trades open: they keep their size until closed, like after a deposit
+        keep = [l for l in book.lots() if l.lot_kind not in n2_core.KINDS]
+        for l in keep:
+            m = meta(l)
+            m["dep"] = float(m.get("dep", 1.0)) * old / alloc
+            set_meta(l, m)
+        st["alloc"] = alloc
+        _save(db, portfolio, st, commit=False)
+        db.commit()
+        log(f"[SHARE] V10 now sizes from {alloc:.0%} of the wallet (was {old:.0%}); {len(keep)} open trades keep their size")
+    cap = total * alloc
 
     # 4) time exits
     for lot in book.lots(TRADE_KINDS):
@@ -855,4 +906,14 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
     st["last_bar"] = str(t)
     _save(db, portfolio, st)
     db.commit()
+
+    # 8) N2 on its own share, last: a problem in it must not touch V10
+    if cfg.get("n2"):
+        try:
+            n2_core.step(book, st, snap.get("n2") or [], t, cfg["n2"], total * cfg["n2"]["alloc"], px, log, lambda: _save(db, portfolio, st), summary)
+            _save(db, portfolio, st)
+        except Exception as e:
+            db.rollback()
+            log(f"[N2] [ALERT] round not finished: {type(e).__name__}: {e}")
+            summary["n2_error"] = f"{type(e).__name__}: {e}"
     return summary

@@ -121,14 +121,14 @@ def bot(backend_modules, monkeypatch):
     db.commit()
 
     class Bot:
-        pid, logs = port.id, []
+        pid, logs, cfg = port.id, [], None      # cfg None = SMALL V10
 
-        def snap(self, bar, news=False, e3=False, W=None):
+        def snap(self, bar, news=False, e3=False, W=None, n2=()):
             t = T0 + bar * market.BAR
             b = pd.DataFrame([dict(open=fx.px[SYM], high=fx.px[SYM], low=fx.px[SYM], close=fx.px[SYM])], index=[t])
             return dict(bar=t, ok=True, close=dict(fx.px), W=W or {}, F={}, news=[dict(source="upbit", base="NEW", sym=SYM, t=t)] if news else [],
                         sig=dict(e3=[SYM] if e3 else [], e6=[], flow=[], reshort=[], pyramid=[]), adv={s: 1e9 for s in fx.px},
-                        lvol={s: 0 for s in fx.px}, onb={s: pd.Timestamp("2026-01-01") for s in fx.px}, bars={SYM: b}, base={s: s[:-4] for s in fx.px})
+                        lvol={s: 0 for s in fx.px}, onb={s: pd.Timestamp("2026-01-01") for s in fx.px}, bars={SYM: b}, n2=[dict(e, bar=t + e.get("late", 0) * market.BAR, t=t) for e in n2], base={s: s[:-4] for s in fx.px})
 
         def tick(self, bar, **kw):
             """A fresh DB session per tick, like the real engine; an exception is swallowed like engine.run_orders_portfolio does."""
@@ -138,7 +138,7 @@ def bot(backend_modules, monkeypatch):
             monkeypatch.setattr(V, "snapshot", lambda *a, **k: s)
             d = D.SessionLocal()
             try:
-                V.run_portfolio(d, d.get(D.Portfolio, self.pid), V.SMALL_V10, self.logs.append)
+                V.run_portfolio(d, d.get(D.Portfolio, self.pid), self.cfg or V.SMALL_V10, self.logs.append)
             except (RuntimeError, KeyError) as e:
                 d.rollback()
                 self.logs.append(f"ERROR {e}")

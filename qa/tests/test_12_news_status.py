@@ -205,6 +205,27 @@ def test_source_not_used_by_the_bot_is_no_problem(ns):
 
 
 @pre
+def test_with_50_50_all_seven_sources_are_traded(ns):
+    from database import Portfolio
+    from trading import n2_sources
+    assert [v["used"] for v in ns.run()[1].values()].count(True) == 3
+    m = Portfolio(algorithm_name="QA-MIX", file_name="mix_50_50.py", algo_type="crypto", trading_type="future", execution_type="paper", balance_usd=300, initial_balance=300,
+                  created_at=(NOW - 60 * D).to_pydatetime(), is_deleted=0, is_paused=0)
+    ns.db.add(m)
+    ns.db.commit()
+    try:
+        ns.state.put(ns.db, n2_sources.KEY, {"kucoin": {"AAA": (NOW - 3 * D).isoformat()}, "bybit": {}, "binance": {"AAA": "old"}, "bithumb": {}})
+        d, s, x = ns.run()
+        assert all(v["used"] for v in s.values()) and x["kucoin", "AAA"]["code"] == "before_start", "news from before 50 + 50 started is not a missed trade"
+        assert s["bybit"]["missed"] == ["AAA"] and d["status"] == "problem"
+        ns.web.fail["bybit"] = 403
+        assert ns.run()[0]["status"] == "problem", "a source that is traded must be readable"
+    finally:
+        ns.db.delete(m)
+        ns.db.commit()
+
+
+@pre
 def test_news_the_bot_did_not_write_down(ns):
     ns.web.upbit.append(("HOLD", NOW - 30 * H))
     d, s, x = ns.run()
@@ -256,7 +277,7 @@ def test_icons_on_the_trade_page_and_todays_news(page, cfg):
     page.goto(cfg.web_url + "/")
     box = page.get_by_role("region", name="แหล่งข่าว")
     expect(box.locator("li[data-source]")).to_have_count(7, timeout=90000)
-    expect(box.get_by_text("บอทใช้เทรดอยู่")).to_be_visible()
+    expect(box.get_by_text("บอทเปิดไม้จากข่าวของเว็บเหล่านี้")).to_be_visible()
     expect(box.get_by_text(re.compile("^วันนี้(มี|ยัง|บอท)"))).to_be_visible()
     page.get_by_role("link", name=re.compile("ดูข่าววันนี้")).click()
     page.wait_for_url(re.compile(r"/news$"))

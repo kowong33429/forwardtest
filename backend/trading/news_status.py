@@ -142,7 +142,7 @@ def _trades(db, sym, t0, t1):
     return sorted({n for (n,) in q.distinct()})
 
 
-def explain(db, src, base, t, now, perps, started):
+def explain(db, src, base, t, now, perps, started, n2_on=False):
     """(code, coin, days on Binance, portfolios that traded it) for one listing. Codes: no_perp, too_young, waiting, before_start, traded, no_trade, n2_ok."""
     from algorithms.v15_core import NEWS_MIN_AGE, match_perp
     sym = match_perp(base, perps)
@@ -151,7 +151,7 @@ def explain(db, src, base, t, now, perps, started):
     age = (t - perps[sym]["onboard"]).days
     if age < NEWS_MIN_AGE.get(src, N2_MIN_AGE):
         return "too_young", sym, age, []
-    if src not in NEWS_MIN_AGE:
+    if src not in NEWS_MIN_AGE and not n2_on:
         return "n2_ok", sym, age, []
     round_at = t.floor("4h") + market.BAR           # the bot acts right after the bar that holds the news has closed
     names = _trades(db, sym, round_at, round_at + 2 * market.BAR)      # book-1 entries may fill one bar later
@@ -179,14 +179,20 @@ def _build(db):
         perps, perps_error = None, _why(e)
     born = [p.created_at for p in db.query(Portfolio).filter(Portfolio.file_name.in_(ORDER_FILES), Portfolio.is_deleted == 0).all() if p.created_at]
     started = pd.Timestamp(min(born)).tz_localize(None) - pd.Timedelta(hours=7) if born else None
+    # 50 + 50 trades the news of all seven sources; V10 alone only the first three
+    n2_on = db.query(Portfolio).filter(Portfolio.file_name == "mix_50_50.py", Portfolio.is_deleted == 0, Portfolio.is_paused == 0).count() > 0
+    n2_table = (state.get(db, n2_sources.KEY, default={}) or {}) if n2_on else {}
+    if n2_on:
+        hist.setdefault("n2_since", now.isoformat())
     sources, listings = [], []
-    for src, (name, used, _) in SOURCES.items():
+    for src, (name, v10, _) in SOURCES.items():
+        used, since = v10 or n2_on, started if v10 else pd.Timestamp(hist["n2_since"]) if n2_on else None
         r, h = res[src], hist.setdefault(src, {})
         h["fails"] = 0 if r["ok"] else int(h.get("fails", 0)) + 1
         if r["ok"]:
             h["last_ok"] = _iso(now)
         h["checks"] = (h.get("checks") or [])[-(KEEP - 1):] + [1 if r["ok"] else 0]
-        stored = table.get(src)
+        stored = table.get(src) if v10 else n2_table.get(src)
         first = {}
         for b, t in r["rows"]:
             first[b] = min(first.get(b, t), t)
@@ -199,7 +205,7 @@ def _build(db):
             events = first
         for b, t in events.items():
             if now - pd.Timedelta(days=DAYS) <= t <= now and perps is not None:
-                code, sym, age, names = explain(db, src, b, t, now, perps, started)
+                code, sym, age, names = explain(db, src, b, t, now, perps, since, n2_on)
                 listings.append(dict(source=src, source_name=name, base=b, time=_iso(t), code="missed" if b in missed else code, symbol=sym, days_on_binance=age, portfolios=names))
         last = max(events.values(), default=None)
         quiet = (now - last).days if r["ok"] and last is not None and src in QUIET_DAYS and (now - last).days > QUIET_DAYS[src] else None

@@ -76,6 +76,7 @@ export default function News() {
   if (!data && !error) return <LoadingSpinner text="กำลังอ่านข่าว..." />;
 
   const used = new Set((data?.sources ?? []).filter(s => s.used).map(s => s.id));
+  const allUsed = !!data && data.sources.every(s => s.used);
   const bot = (data?.listings ?? []).filter(l => used.has(l.source));
   const { today, matched, lost, broken } = data ? todaysNews(data) : { today: [], matched: [], lost: [], broken: [] };
 
@@ -118,10 +119,17 @@ export default function News() {
           <div className="card" style={{ marginBottom: '1rem' }}>
             <div style={{ fontWeight: 600, marginBottom: '0.5rem' }}>ข่าวจะเข้าเงื่อนไขเมื่อ</div>
             <ol style={{ color: GREY, fontSize: '0.9rem', paddingLeft: '1.25rem', listStyle: 'decimal' }}>
-              <li>Upbit, OKX หรือ Coinbase เพิ่ง list เหรียญนั้นเป็นครั้งแรก</li>
-              <li>เหรียญนั้นมีใน Binance Futures แล้ว</li>
-              <li>ข่าว OKX และ Coinbase: เหรียญต้องอยู่บน Binance Futures อย่างน้อย 3 วัน</li>
+              <li>เว็บที่บอทใช้เพิ่ง list เหรียญนั้นเป็นครั้งแรก</li>
+              <li>เหรียญนั้นมีใน Binance Futures อยู่แล้ว</li>
+              <li>เหรียญอยู่บน Binance Futures นานพอ (ดูตาราง)</li>
             </ol>
+            <table style={{ fontSize: '0.85rem', color: GREY }}>
+              <thead><tr><th>กลยุทธ์</th><th>ใช้ข่าวจาก</th><th>เหรียญต้องอยู่บน Binance</th></tr></thead>
+              <tbody>
+                <tr><td>V10</td><td>Upbit, OKX, Coinbase</td><td>Upbit ไม่จำกัด · OKX, Coinbase 3 วัน</td></tr>
+                {allUsed && <tr><td>N2 (ครึ่งหนึ่งของ 50 + 50)</td><td>ครบทั้ง 7 เว็บ</td><td>10 วัน</td></tr>}
+              </tbody>
+            </table>
           </div>
           {(data.backups ?? []).length > 0 && (
             <details className="card" style={{ marginBottom: '1rem' }}>

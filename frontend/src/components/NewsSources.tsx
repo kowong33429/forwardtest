@@ -35,16 +35,24 @@ function Icons({ sources }: { sources: NewsSource[] }) {
   );
 }
 
-/** Can the bot's server connect to each news source? Two groups: used for trading now / not used yet. The icon says nothing about whether there is news. */
+/** Can the bot's server connect to each news source? Sources the bot does not trade from (if any) stand apart. The icon says nothing about whether there is news. */
 export default function NewsSources({ sources }: { sources: NewsSource[] }) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: '1.25rem 2rem' }}>
-      {[true, false].map(used => (
-        <div key={String(used)}>
-          <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginBottom: '0.5rem' }}>{used ? 'บอทใช้เทรดอยู่' : 'ยังไม่ใช้ (เตรียมให้ N2)'}</div>
-          <Icons sources={sources.filter(s => s.used === used)} />
-        </div>
-      ))}
+      {[true, false].map(used => {
+        const group = sources.filter(s => s.used === used);
+        if (!group.length) return null;
+        const ok = group.filter(s => s.ok && !s.quiet_days).length;
+        return (
+          <div key={String(used)}>
+            <div style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: '0.6rem' }}>
+              {used ? 'บอทเปิดไม้จากข่าวของเว็บเหล่านี้' : 'แค่ดูไว้ ยังไม่เปิดไม้'}{' '}
+              <span style={{ color: ok === group.length ? 'var(--success)' : '#fbbf24', fontWeight: 400, whiteSpace: 'nowrap' }}>· เชื่อมต่อได้ {ok} จาก {group.length}</span>
+            </div>
+            <Icons sources={group} />
+          </div>
+        );
+      })}
     </div>
   );
 }
