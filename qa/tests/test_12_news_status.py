@@ -31,11 +31,12 @@ class Web:
     """Fake exchanges. fail[source] = exception or HTTP code."""
     def __init__(self):
         self.fail, self.calls, self.okx_age = {}, 0, 3 * D
+        self.posts = True
         self.upbit = [("AAA", NOW - 9 * H), ("NOPERP", NOW - 2 * D), ("GONE", NOW - 5 * D)]
 
     def get(self, url, **kw):
         self.calls += 1
-        src = next(s for k, s in (("api.upbit.com", "upbit_api"), ("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
+        src = next(s for k, s in (("t.me/", "telegram"), ("api.upbit.com", "upbit_api"), ("upbit", "upbit"), ("okx.com", "okx"), ("okx.cab", "okx2"), ("coinbase", "coinbase"), ("kucoin", "kucoin"),
                                   ("bytick", "bybit"), ("binance.com", "binance"), ("bithumb", "bithumb")) if k in url)
         f = self.fail.get(src)
         if isinstance(f, Exception):
@@ -43,6 +44,12 @@ class Web:
         if f:
             return Resp({}, f)
         t = NOW - 3 * D
+        if src == "telegram":
+            r = Resp(None)
+            r.text = '<div class="tgme_widget_message_wrap x"><div class="tgme_widget_message_text js">[거래] 디아(DIA) KRW 마켓<br/>x</div><time datetime="2026-12-23T06:50:01+00:00" class="time">' if self.posts else "<html>"
+            return r
+        if "instruments" in url:
+            return Resp({"data": [dict(baseCcy="AAA", listTime=ms(t)), dict(baseCcy="NEW", listTime=ms(NOW + 5 * H))]})
         return Resp({
             "upbit": {"data": {"total_pages": 1, "notices": [dict(title=f"x({b}) 디지털 자산 추가", first_listed_at=t_.isoformat() + "+00:00") for b, t_ in self.upbit]}},
             "upbit_api": [dict(market=f"KRW-{i}") for i in range(300)],
@@ -151,6 +158,20 @@ def test_upbit_refused_shows_whether_the_official_api_works(ns):
     assert ns.run()[1]["upbit"]["error"] == "HTTP 403 (this server is blocked); official market API: works (300 markets)"
     ns.web.fail["upbit_api"] = 403
     assert ns.run()[1]["upbit"]["error"].count("blocked") == 2
+
+
+@pre
+def test_backups_are_checked_but_never_a_problem(ns):
+    d = ns.run()[0]
+    b = {x["name"]: x for x in d["backups"]}
+    assert len(b) == 7 and all(x["ok"] for x in b.values()), b
+    assert b["Upbit Telegram"]["detail"] == "1 posts, newest 23 Dec 06:50 UTC" and "1 announced ahead" in b["OKX pair list"]["detail"]
+    ns.web.fail["telegram"] = 403
+    d = ns.run()[0]
+    assert d["status"] == "ok" and [x["ok"] for x in d["backups"] if "Telegram" in x["name"]] == [False] * 3
+    ns.web.fail.clear()
+    ns.web.posts = False
+    assert "no post was recognised" in ns.run()[0]["backups"][0]["detail"]
 
 
 @pre

@@ -123,6 +123,18 @@ export default function News() {
               <li>ข่าว OKX และ Coinbase: เหรียญต้องอยู่บน Binance Futures อย่างน้อย 3 วัน</li>
             </ol>
           </div>
+          {(data.backups ?? []).length > 0 && (
+            <details className="card" style={{ marginBottom: '1rem' }}>
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>แหล่งสำรองของ Upbit และ OKX (ลองอ่านอยู่ ยังไม่ใช้เทรด)</summary>
+              <ul style={{ listStyle: 'none', margin: '0.75rem 0 0', padding: 0 }}>
+                {(data.backups ?? []).map(b => (
+                  <li key={b.name} data-backup={b.name} style={{ padding: '0.4rem 0', fontSize: '0.9rem' }}>
+                    <span style={{ color: b.ok ? GREEN : RED, fontWeight: 700 }}>{b.ok ? '✓' : '✕'}</span> {b.name} <span style={{ color: GREY }}>{b.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           <More title={`ข่าวก่อนหน้านี้ ${data.days} วัน`} items={bot.filter(l => !today.includes(l))} />
           <More title="ข่าวจากแหล่งที่บอทยังไม่ใช้" items={data.listings.filter(l => !used.has(l.source))} />
         </>

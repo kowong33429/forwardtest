@@ -4,7 +4,7 @@ import React from 'react';
 export type NewsSource = { id: string; name: string; used: boolean; ok: boolean; error: string | null; note: string | null; fails: number; last_ok: string | null;
   checks_ok: number; checks: number; latest: string | null; bot_coins: number | null; missed: string[]; quiet_days?: number | null };
 export type NewsListing = { source: string; source_name: string; base: string; time: string; code: string; symbol: string | null; days_on_binance: number | null; portfolios: string[] };
-export type NewsStatus = { status: string; checked: string; days: number; sources: NewsSource[]; listings: NewsListing[]; binance_error: string | null };
+export type NewsStatus = { status: string; checked: string; days: number; sources: NewsSource[]; backups?: { source: string; name: string; ok: boolean; detail: string }[]; listings: NewsListing[]; binance_error: string | null };
 
 export const thaiTime = (iso: string | null) => iso ? new Date(iso).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '-';
 

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import requests
 
-from trading import market, n2_sources, news, state
+from trading import market, n2_sources, news, state, telegram_news as tg
 
 logger = logging.getLogger("NewsStatus")
 KEY = "news_status"
@@ -84,6 +84,41 @@ SOURCES = {   # id: (name, traded by the bot now?, reader -> (rows, note))
 }
 
 
+def _tg(channel):
+    p = tg.posts(channel)
+    return f"{len(p)} posts, newest {max(t for t, _ in p):%d %b %H:%M} UTC"
+
+
+def _okx_cab():
+    d = _fetch(f"{news.OKX_HOSTS[1]}/api/v5/support/announcements?annType=announcements-new-listings&page=1")["data"][0]["details"]
+    return f"{len(d)} notices, newest {max(pd.to_datetime(int(a['pTime']), unit='ms') for a in d):%d %b %Y} (main address: {_okx_newest()})"
+
+
+def _okx_newest():
+    d = _fetch(f"{news.OKX_HOSTS[0]}/api/v5/support/announcements?annType=announcements-new-listings&page=1")["data"][0]["details"]
+    return f"{max(pd.to_datetime(int(a['pTime']), unit='ms') for a in d):%d %b %Y}"
+
+
+def _okx_pairs(host):
+    d = [x for x in _fetch(f"{host}/api/v5/public/instruments?instType=SPOT")["data"] if x.get("listTime")]
+    now = market.now()
+    old = [t for t in (pd.to_datetime(int(x["listTime"]), unit="ms") for x in d) if t <= now]
+    return f"{len({x['baseCcy'] for x in d})} coins, newest {max(old):%d %b %Y}, {len(d) - len(old)} announced ahead"
+
+
+# possible replacements for a source this server cannot read fully; checked and shown, not traded from
+BACKUPS = [("upbit", "Upbit Telegram", lambda: _tg(tg.UPBIT)), ("upbit", "Upbit market list", lambda: f"{len(_fetch('https://api.upbit.com/v1/market/all'))} markets"),
+           ("okx", "OKX Telegram", lambda: _tg(tg.OKX_EN)), ("okx", "OKX Telegram (Chinese)", lambda: _tg(tg.OKX_CN)), ("okx", "OKX spare address", _okx_cab),
+           ("okx", "OKX pair list", lambda: _okx_pairs(news.OKX_HOSTS[0])), ("okx", "OKX pair list, spare address", lambda: _okx_pairs(news.OKX_HOSTS[1]))]
+
+
+def _backup(b):
+    try:
+        return dict(source=b[0], name=b[1], ok=True, detail=b[2]())
+    except Exception as e:
+        return dict(source=b[0], name=b[1], ok=False, detail=_why(e))
+
+
 def _why(e):
     """Short reason without the full URL."""
     if isinstance(e, Unreadable):
@@ -149,6 +184,7 @@ def _build(db):
     now = market.now()
     with ThreadPoolExecutor(4) as ex:
         res = dict(zip(SOURCES, ex.map(_read, SOURCES)))
+        backups = list(ex.map(_backup, BACKUPS))
     table = state.get(db, news.KEY, default={}) or {}
     hist = state.get(db, KEY, default={}) or {}
     try:
@@ -189,7 +225,7 @@ def _build(db):
     bad = [s["name"] for s in sources if s["used"] and (not s["ok"] or s["missed"] or s["quiet_days"])]
     if bad:
         logger.warning(f"news sources of the bot with a problem: {', '.join(bad)}")
-    return dict(status="problem" if bad else "ok", checked=_iso(now), days=DAYS, sources=sources, listings=listings, binance_error=perps_error)
+    return dict(status="problem" if bad else "ok", checked=_iso(now), days=DAYS, sources=sources, backups=backups, listings=listings, binance_error=perps_error)
 
 
 def get(db, max_age=MAX_AGE):
