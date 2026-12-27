@@ -24,7 +24,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from algorithms import n2_core
+from algorithms import legs_core, n2_core
 from trading import market, n2_sources, news, state
 from trading import binance_futures as bf
 from trading.lots import Book, meta, set_meta, side_sign
@@ -54,6 +54,9 @@ SMALL_V10 = dict(name="SMALL V10", size=0.24, k=2.0, flow_w=0.5, max_hold=168, b
                  max_gross=3.0, max_part=0.02 / 3, wealth=[(20000.0, 0.75), (100000.0, 0.5)], min_order=5.0)
 # 50 + 50 (research e508-e511): SMALL v10 sized from half of the wallet, N2 from the other half; every V10 rule is the same
 MIX_50_50 = dict(SMALL_V10, name="50 + 50", alloc=0.5, n2=n2_core.N2)
+# 50 + 50 + legs (research e538 SV, e574): the same, plus two long / short legs of up to 1 x the wallet, and no smaller size above $20k / $100k (user, 28 Dec 2026)
+MIX_LEGS = dict(MIX_50_50, name="50 + 50 + legs", legs=legs_core.LEGS, wealth=None)
+SIDE_KINDS = n2_core.KINDS + legs_core.KINDS        # their coins must not change V10's lists
 
 
 # =====================================================================================================================
@@ -278,12 +281,12 @@ _SIG_LOCK = threading.Lock()
 def _held_symbols(db):
     from database import FuturesPosition
     return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.isnot(None),
-                                                                     FuturesPosition.lot_kind.notin_(n2_core.KINDS)).all()}      # N2's coins must not change V10's lists
+                                                                     FuturesPosition.lot_kind.notin_(SIDE_KINDS)).all()}      # N2's coins must not change V10's lists
 
 
 def _n2_symbols(db):
     from database import FuturesPosition
-    return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.in_(n2_core.KINDS)).all()}
+    return {r.symbol for r in db.query(FuturesPosition.symbol).filter(FuturesPosition.lot_kind.in_(SIDE_KINDS)).all()}
 
 
 def n2_events(db, S, perps, t, log):
@@ -298,6 +301,19 @@ def n2_events(db, S, perps, t, log):
         db.rollback()
         log(f"[N2] [ALERT] listing news not read: {type(e).__name__}: {e}")
     return out
+
+
+def legs_targets(db, t, log):
+    """Targets of the two legs, or None. Only worked out while a portfolio uses them; a problem here never stops V10 or N2."""
+    from database import Portfolio
+    try:
+        if not db.query(Portfolio).filter(Portfolio.file_name == "mix_50_50_legs.py", Portfolio.is_deleted == 0).count():
+            return None
+        return legs_core.targets(t, log)
+    except Exception as e:
+        db.rollback()
+        log(f"[LEGS] [ALERT] targets not worked out: {type(e).__name__}: {e}")
+        return None
 
 
 def match_perp(base, perps):                                                 # tools/events.match_perp
@@ -357,7 +373,8 @@ def snapshot(db, symbols=None, log=print):
                     F={k: float(v) for k, v in F[F.abs() > 1e-9].items()}, sig=sig, news=ev, adv={k: float(v) for k, v in adv.items()}, lvol={k: float(v) for k, v in lvol.items()}, onb=onb,
                     bars={s: market.STORE.data[s] for s in syms if s in market.STORE.data}, base={s: perps[s]["base"] for s in perps})
         if symbols is None:                         # bars and prices of N2's coins, beside (not in) the panel V10 ranks on
-            for s in (_n2_symbols(db) | {e["sym"] for e in n2ev}) - set(syms):
+            data["legs"] = legs_targets(db, t, log) if ok else None
+            for s in (_n2_symbols(db) | {e["sym"] for e in n2ev} | set(data["legs"] or {})) - set(syms):
                 if s in perps:
                     market.STORE.ensure(s, bars=200, cut=cut)
                     df = market.STORE.data.get(s)
@@ -440,7 +457,7 @@ def _process_bars(book, lot, bars, last_bar, upto, real, log, trail=True):
 
 
 _PLOCKS, _PLOCKS_GUARD = {}, threading.Lock()
-ORDER_FILES = ("v15.py", "small_v10.py", "mix_50_50.py")
+ORDER_FILES = ("v15.py", "small_v10.py", "mix_50_50.py", "mix_50_50_legs.py")
 
 
 def _plock(pid):
@@ -760,7 +777,7 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
     total, alloc = cap, cfg.get("alloc", 1.0)       # share of the wallet V10 sizes from (brake and wealth steps look at all of it)
     old = float(st.get("alloc", 1.0))
     if old != alloc:                                # strategy changed with trades open: they keep their size until closed, like after a deposit
-        keep = [l for l in book.lots() if l.lot_kind not in n2_core.KINDS]
+        keep = [l for l in book.lots() if l.lot_kind not in SIDE_KINDS]
         for l in keep:
             m = meta(l)
             m["dep"] = float(m.get("dep", 1.0)) * old / alloc
@@ -916,4 +933,13 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
             db.rollback()
             log(f"[N2] [ALERT] round not finished: {type(e).__name__}: {e}")
             summary["n2_error"] = f"{type(e).__name__}: {e}"
+
+    # 9) the two legs, after everything else: a problem in them must not touch V10 or N2
+    if cfg.get("legs"):
+        try:
+            legs_core.step(book, snap.get("legs"), total, cfg["legs"], px, log)
+        except Exception as e:
+            db.rollback()
+            log(f"[LEGS] [ALERT] round not finished: {type(e).__name__}: {e}")
+            summary["legs_error"] = f"{type(e).__name__}: {e}"
     return summary

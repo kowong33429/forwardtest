@@ -180,7 +180,7 @@ def _build(db):
     born = [p.created_at for p in db.query(Portfolio).filter(Portfolio.file_name.in_(ORDER_FILES), Portfolio.is_deleted == 0).all() if p.created_at]
     started = pd.Timestamp(min(born)).tz_localize(None) - pd.Timedelta(hours=7) if born else None
     # 50 + 50 trades the news of all seven sources; V10 alone only the first three
-    n2_on = db.query(Portfolio).filter(Portfolio.file_name == "mix_50_50.py", Portfolio.is_deleted == 0, Portfolio.is_paused == 0).count() > 0
+    n2_on = db.query(Portfolio).filter(Portfolio.file_name.in_(("mix_50_50.py", "mix_50_50_legs.py")), Portfolio.is_deleted == 0, Portfolio.is_paused == 0).count() > 0
     n2_table = (state.get(db, n2_sources.KEY, default={}) or {}) if n2_on else {}
     if n2_on:
         hist.setdefault("n2_since", now.isoformat())

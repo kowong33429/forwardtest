@@ -175,12 +175,13 @@ DEFAULT_ALGORITHMS = {
     "V15 Listing Short": {"desc": "Shorts new Binance futures listings in 3 books (bar 3 / bar 6 / taker-selling), re-shorts and Upbit/OKX/Coinbase listing news; BNB hedge 75%; long overlay (trend, momentum, pump, money flow). Stop +30%, take profit -40%, trail 40%, 21 days. Monthly brake 10/15%, pauses at -30% in a month.", "file": "v15.py", "trading_type": "future"},
     "SMALL V10": {"desc": "V15 at 2x for small accounts: confident signals up to x4, max 3x per book, weekly sizing, brake 35/50%, 28-day hold, liquidity cap, scales down above $20k and $100k. Very volatile (research: a -50% month is normal).", "file": "small_v10.py", "trading_type": "future"},
     "50 + 50": {"desc": "V10 (small-account version) and N2, each at half size on one shared wallet. N2 shorts a coin after Upbit, OKX, Coinbase, KuCoin, Bybit, Binance spot or Bithumb lists it (stop +30%, target -40%, 28 days, BTC hedge). Research 2023-2026: smaller drawdowns than V10 alone (a -50% fall is still possible).", "file": "mix_50_50.py", "trading_type": "future"},
+    "50 + 50 + legs": {"desc": "The 50 + 50 strategy (V10 and N2 at half size each) plus two long / short legs on the same wallet: every day long the top 20% and short the bottom 20% of the 50 most traded coins by taker buying (7 days) and by closeness to the 1-year high, up to 1x the wallet in total. Out of a coin for 7 days after a 20% move against it within 24 h; smaller when the legs swing more than usual. A -50% fall is still possible.", "file": "mix_50_50_legs.py", "trading_type": "future"},
     "ML Predict Entry Point": {"desc": "Pooled XGBoost model scoring P(+100%/30d rally starts here) per coin from strict n-1 features (scale-free TA + publication-lagged macro + Fear&Greed). Allocates to the top probabilities above the model's trained threshold.", "file": "ml_predict_entry.py"},
     "V43 Whipsaw Killer": {"desc": "The ultimate Gold Future AI using HMM and Kalman Filter with CHOP indicator to avoid fractal consolidations. Supports Exness MT5 Cent account.", "file": "v43.py", "algo_type": "forex", "trading_type": "future"},
 }
 
 ALGORITHMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "algorithms")
-NON_STRATEGY_FILES = {"backtester.py", "data_fetcher.py", "__init__.py", "v15_core.py", "n2_core.py"}
+NON_STRATEGY_FILES = {"backtester.py", "data_fetcher.py", "__init__.py", "v15_core.py", "n2_core.py", "legs_core.py"}
 
 def seed_algorithm_library(db: Session):
     """Upsert the built-in algorithms into the library and link existing portfolios to them."""
@@ -224,6 +225,21 @@ def setup_50_50(db: Session):
     db.commit()
     logger.info(f"portfolio {p.id} now runs 50 + 50; paper portfolio created")
 
+def setup_legs(db: Session):
+    """Once, ordered by the user on 28 Dec 2026: the real 50 + 50 portfolio runs 50 + 50 + legs from now on (same row: history, open trades and state stay
+    as they are), and a paper portfolio of the same strategy starts beside it. The paper 50 + 50 keeps running: it is what the legs have to beat."""
+    real = db.query(Portfolio).filter(Portfolio.algorithm_name == "50 + 50 - REAL $300", Portfolio.execution_type == "real", Portfolio.file_name == "mix_50_50.py", Portfolio.is_deleted == 0).all()
+    algo = db.query(database.Algorithm).filter(database.Algorithm.file_name == "mix_50_50_legs.py").first()
+    if len(real) != 1 or algo is None:
+        return
+    p, paper = real[0], "50 + 50 + legs - PAPER $300"
+    p.algorithm_name, p.algorithm_id, p.file_name, p.description = "50 + 50 + legs - REAL $300", algo.id, algo.file_name, algo.description
+    if not db.query(Portfolio).filter(Portfolio.algorithm_name == paper, Portfolio.is_deleted == 0).first():
+        db.add(Portfolio(algorithm_name=paper, algorithm_id=algo.id, file_name=algo.file_name, algo_type=algo.algo_type, trading_type=algo.trading_type, execution_type="paper",
+                         balance_usd=300.0, initial_balance=300.0, high_water_mark=300.0, description=algo.description, is_paused=0, is_deleted=0))
+    db.commit()
+    logger.info(f"portfolio {p.id} now runs 50 + 50 + legs; paper portfolio created")
+
 def validate_algorithm_file(file_name: str):
     if not file_name.endswith(".py") or os.path.basename(file_name) != file_name or file_name in NON_STRATEGY_FILES:
         raise HTTPException(status_code=400, detail="Invalid algorithm file name")
@@ -261,6 +277,7 @@ async def lifespan(app: FastAPI):
         db.rollback()
     try:
         setup_50_50(db)
+        setup_legs(db)
     except Exception as e:
         print(f"Error setting up 50 + 50: {e}")
         db.rollback()

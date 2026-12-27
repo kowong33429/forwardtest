@@ -75,7 +75,7 @@ def test_algorithms_page_lists_library(logged_in_page, cfg, algorithms):
     page.wait_for_url(re.compile(r"/algorithms$"))
     expect(page.get_by_role("heading", name=re.compile("Start a New Portfolio"))).to_be_visible()
     for a in algorithms:
-        expect(page.get_by_role("button", name=re.compile(re.escape(a["name"])))).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile(re.escape(a["name"]) + r"\s*(crypto|forex|stock)"))).to_be_visible()
 
 
 @pytest.mark.smoke
