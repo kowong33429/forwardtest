@@ -128,7 +128,7 @@ def step(book, W, total, cfg, px, log):
         usd, least = w * cfg["size"] * total * dep, min_order(s) * 1.05                    # 5% spare: quantities are rounded down
         if held * w <= 0 and abs(usd) < least:                                             # a new position (or a turn) too small for Binance
             if w:
-                small.append(s)
+                small.append(f"{s} ${abs(usd):.2f} (needs ${least:.2f})")
             if held:
                 book.set_target(s, KIND, 0.0, p, 0.0, "legs: out")
             continue
@@ -136,3 +136,5 @@ def step(book, W, total, cfg, px, log):
     lots = book.lots(KIND)
     usd = lambda d: sum(l.amount * px.get(l.symbol, l.avg_entry_price) for l in lots if l.direction == d)
     log(f"[LEGS] {len(lots)} positions, long ${usd('LONG'):,.0f} short ${usd('SHORT'):,.0f} of ${total:,.0f}" + (f" | too small for Binance: {len(small)}" if small else ""))
+    if small:
+        log(f"[LEGS] NOT OPENED, below Binance's minimum order: {', '.join(small)}")

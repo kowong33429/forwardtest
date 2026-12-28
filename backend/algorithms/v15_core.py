@@ -861,17 +861,24 @@ def _run_locked(db, portfolio, cfg, log, real, snap):
                         q = bf.round_qty(sym, notional / lim, lim, market_order=False)
                         book._ensure_symbol(sym)
                     except (bf.TooSmall, bf.BinanceError) as e:
-                        log(f"[REAL] limit entry {sym} not placed: {e}")
+                        log(f"[REAL] NOT OPENED limit {kind} SHORT {sym} ${notional:,.2f}: {bf.why(e) if isinstance(e, bf.BinanceError) else e}")
                         continue
                     p.update(cid=book.new_id(), qty=q, t=time.time())
                     pending.append(p)
                     _save(db, portfolio, st)        # written down before it is sent
                     try:
-                        p["order_id"] = bf.limit_order(sym, "SELL", "SHORT", q, lim, client_id=p["cid"])
+                        while not p.get("order_id"):
+                            try:
+                                p["order_id"] = bf.limit_order(sym, "SELL", "SHORT", q, lim, client_id=p["cid"])
+                            except bf.BinanceError as e:      # position limit: same size again at lower leverage, see lots._send_entry
+                                if e.code != bf.OVER_LIMIT or isinstance(e, bf.BinanceUnknown) or not book.lower_leverage(sym, q * lim, kind):
+                                    raise
+                                p.update(cid=book.new_id(), t=time.time())
+                                _save(db, portfolio, st)
                     except bf.BinanceUnknown as e:
                         log(f"[REAL] limit entry {sym}: {e} -> will ask Binance, not sending it again")
                     except bf.BinanceError as e:
-                        log(f"[REAL] limit entry {sym} not placed: {e}")
+                        log(f"[REAL] NOT OPENED limit {kind} SHORT {sym} ${notional:,.2f}: {bf.why(e) if isinstance(e, bf.BinanceError) else e}")
                         pending.remove(p)
                         _save(db, portfolio, st)
                         continue

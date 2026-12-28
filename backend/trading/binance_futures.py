@@ -143,6 +143,37 @@ def ensure_symbol(sym, leverage=10):
     raise last
 
 
+OVER_LIMIT = -2027                    # "Exceeded the maximum allowable position at current leverage": certainly not executed
+LOWER_LEVERAGE = (9, 8, 7, 6, 5, 4, 3, 2, 1)
+
+
+def lower_leverage(sym, now, need, floor=1):
+    """Set the highest leverage below `now` (not under `floor`) that lets the coin hold `need` USDT. Returns it, or None if Binance allows none.
+    The order size does not change: lower leverage only locks more of the wallet as margin."""
+    for lev in LOWER_LEVERAGE:
+        if lev >= now or lev < floor:
+            continue
+        try:
+            r = _request("POST", "/fapi/v1/leverage", {"symbol": sym, "leverage": lev})
+        except BinanceUnknown:
+            return None               # connection trouble: leave it for the next round
+        except BinanceError:
+            continue
+        if float(r.get("maxNotionalValue") or "inf") >= need:
+            return lev
+    return None
+
+
+WHY = {-2027: "over Binance's position limit for this coin", -2019: "not enough free margin in the wallet",
+       -4164: "below Binance's minimum order", -4005: "above Binance's maximum order", -1121: "the coin is not traded on Binance now",
+       -4140: "the coin is not open for trading now", -4131: "too few orders in the book (price would slip too far)", -1003: "too many requests to Binance"}
+
+
+def why(e):
+    """Plain reason of a refusal, with Binance's own words behind it."""
+    return f"{WHY[e.code]} ({e})" if e.code in WHY else str(e)
+
+
 def account():
     return _request("GET", "/fapi/v2/account")
 

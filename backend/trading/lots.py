@@ -19,6 +19,9 @@ logger = logging.getLogger("Lots")
 PAPER_COST = 0.0015
 REAL_FEE = 0.0005
 STOP_SLIP = 0.002
+# Lower leverage locks more margin. Shorts after news / listings earn most per dollar locked (research e576), so the overlay and the
+# legs may only lower a coin's leverage while this share of the wallet stays free: one V10 news short + one N2 short, both at 1x.
+LOW_PRIORITY, RESERVE = ("overlay", "legs"), 0.5
 
 
 def meta(lot):
@@ -247,6 +250,45 @@ class Book:
             done[sym] = bf.ensure_symbol(sym, 10)
             state.put(self.db, "binance_symbol_setup", done)
 
+    def lower_leverage(self, sym, notional, kind):
+        """After a -2027 refusal: lower the coin's leverage so that its open lots + this order fit. True = worth another try."""
+        done = state.get(self.db, "binance_symbol_setup", default={}) or {}
+        now = done.get(sym, 10)
+        held = sum(l.amount * l.avg_entry_price for l in self.lots() if l.symbol == sym)
+        need, floor = held + notional, 1
+        if kind in LOW_PRIORITY:
+            try:
+                acc = bf.account()
+            except bf.BinanceError as e:
+                self.log(f"[REAL] {sym}: free margin not known ({e}) -> leverage stays {now}x")
+                return False
+            free, keep = float(acc.get("availableBalance") or 0), RESERVE * float(acc.get("totalMarginBalance") or 0)
+            room = free + held / now - keep
+            floor = need / room if room > 0 else float("inf")
+            if floor >= now or floor > 9:
+                self.log(f"[REAL] {sym}: lower leverage would lock margin kept for news shorts (free ${free:,.0f}, kept ${keep:,.0f}) -> leverage stays {now}x")
+                return False
+        lev = bf.lower_leverage(sym, now, need, floor)
+        if lev is None:
+            self.log(f"[REAL] {sym}: position limit at {now}x leverage, no lower leverage helps" + (f" (not under {floor:.1f}x: the rest is kept for news shorts)" if floor > 1 else ""))
+            return False
+        done[sym] = lev
+        state.put(self.db, "binance_symbol_setup", done)
+        self.log(f"[REAL] {sym}: position limit at {now}x leverage -> {lev}x, sending the same size again")
+        return True
+
+    def _send_entry(self, op, sym, direction, q, price, data, with_state=None):
+        """_send for an order that opens or adds. Refused with -2027 = not executed: same size again at lower leverage,
+        step by step until Binance takes it or 1x is refused too."""
+        args = (op, sym, self._open_side(direction), direction, q, data)
+        while True:
+            try:
+                return self._send(*args, with_state)
+            except bf.BinanceError as e:
+                if e.code != bf.OVER_LIMIT or isinstance(e, bf.BinanceUnknown) or not self.lower_leverage(sym, q * price, data["kind"]):
+                    raise
+            with_state = None             # saved with the first journal entry
+
     # ---------- actions ----------
     def open(self, sym, direction, notional, price, kind, book, sl_pct=None, tp_pct=None, extra=None, reason=None):
         """Open a new lot at market. notional in USDT (> 0). Returns the lot or None."""
@@ -258,23 +300,23 @@ class Book:
             self._ensure_symbol(sym)
             q = bf.round_qty(sym, notional / price, price)
         except bf.TooSmall as e:
-            self.log(f"skip {kind} {sym}: {e}")
+            self.log(f"NOT OPENED {kind} {direction} {sym} ${notional:,.2f}: {e}")
             return None
         except bf.BinanceError as e:
-            self.log(f"[REAL] open {direction} {sym} rejected: {e}")
+            self.log(f"[REAL] NOT OPENED {kind} {direction} {sym} ${notional:,.2f}: {bf.why(e)}")
             return None
         return self.open_qty(sym, direction, q, price, kind, book, sl_pct, tp_pct, extra, reason)
 
     def open_qty(self, sym, direction, q, price, kind, book, sl_pct=None, tp_pct=None, extra=None, reason=None, with_state=None):
         """Real mode: market order for an already rounded quantity, then book it."""
         if self._busy(op="open", sym=sym, direction=direction, kind=kind):
-            self.log(f"skip {kind} {sym}: an earlier order has no known result yet")
+            self.log(f"NOT OPENED {kind} {direction} {sym}: an earlier order has no known result yet")
             return None
         data = dict(kind=kind, book=book, sl_pct=sl_pct, tp_pct=tp_pct, extra=extra, reason=reason)
         try:
-            cid, f = self._send("open", sym, self._open_side(direction), direction, q, data, with_state)
+            cid, f = self._send_entry("open", sym, direction, q, price, data, with_state)
         except bf.BinanceError as e:
-            self.log(f"[REAL] open {direction} {sym} not booked: {e}")
+            self.log(f"[REAL] NOT OPENED {kind} {direction} {sym} ${q * price:,.2f}: {bf.why(e)}")
             return None
         return self._new_lot(sym, direction, f["qty"], f["price"] or price, kind, book, sl_pct, tp_pct, extra, reason, f["order_id"], cid=cid)
 
@@ -382,7 +424,7 @@ class Book:
         try:
             q = bf.round_qty(lot.symbol, notional / price, price)
         except (bf.TooSmall, bf.BinanceError) as e:
-            self.log(f"add to {lot.symbol} skipped: {e}")
+            self.log(f"NOT ADDED {lot.lot_kind} {lot.symbol}: {bf.why(e) if isinstance(e, bf.BinanceError) else e}")
             return False
         return self.add_qty(lot, q, price, reason)
 
@@ -393,9 +435,9 @@ class Book:
         data = dict(kind=lot.lot_kind, book=lot.book, lot_id=lot.id, reason=reason, reset_exits=reset_exits,
                     sl_pct=(reset_exits or [None, None])[0], tp_pct=(reset_exits or [None, None])[1])
         try:
-            cid, f = self._send("add", lot.symbol, self._open_side(lot.direction), lot.direction, q, data, with_state)
+            cid, f = self._send_entry("add", lot.symbol, lot.direction, q, price, data, with_state)
         except bf.BinanceError as e:
-            self.log(f"add to {lot.symbol} skipped: {e}")
+            self.log(f"NOT ADDED {lot.lot_kind} {lot.symbol}: {bf.why(e) if isinstance(e, bf.BinanceError) else e}")
             return False
         return self._apply_add(lot, f["qty"], f["price"] or price, reason, f["order_id"], cid, reset_exits)
 
