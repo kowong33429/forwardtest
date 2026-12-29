@@ -78,7 +78,7 @@ def _get(path, params=None, base=FAPI, retries=4, wait=True):
 
 
 # ---------------- exchange info ----------------
-_info = {"t": 0.0, "perps": None, "raw": None}
+_info = {"t": 0.0, "perps": None}
 
 
 def exchange_info(force=False):
@@ -96,7 +96,7 @@ def exchange_info(force=False):
                 f = {x["filterType"]: x for x in s.get("filters", [])}
                 perps[s["symbol"]] = dict(onboard=pd.to_datetime(int(s["onboardDate"]), unit="ms"), base=s["baseAsset"], filters=f,
                                           qty_prec=s.get("quantityPrecision"), price_prec=s.get("pricePrecision"))
-            _info.update(t=time.time(), perps=perps, raw=raw)
+            _info.update(t=time.time(), perps=perps)
         perps = _info["perps"]
     if AS_OF is not None:   # replay: only coins already listed at AS_OF
         perps = {k: v for k, v in perps.items() if v["onboard"] <= AS_OF}

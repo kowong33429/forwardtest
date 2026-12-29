@@ -1,9 +1,12 @@
+from trading import memory
+memory.tune()                                       # before pandas: the settings only count for memory taken after them
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import traceback
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+import threading
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import text, inspect
 from typing import List
@@ -14,7 +17,7 @@ from database import SessionLocal, Portfolio
 import engine
 from services import mt5_service
 from algorithms import data_fetcher, v15_core
-from trading import market, news_status
+from trading import market, news_status, state
 from apscheduler.schedulers.background import BackgroundScheduler
 from auth import auth_router, get_current_admin
 from logger_setup import setup_logger, set_trace_id
@@ -116,17 +119,61 @@ def migrate_db(engine):
     except Exception as e:
         print("Index migration error:", e)
 
-def run_crypto_ticks():
+_ROUND = threading.Lock()                            # one 4h round at a time in this process
+
+def _active_crypto(db):
+    return db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'crypto').all()
+
+def run_crypto_ticks(only=None):
+    """The 4h round. only = portfolio ids to run (a round that was cut off); None = all."""
+    if not _ROUND.acquire(blocking=False):
+        logger.warning("a 4h round is already running -> not started again")
+        return
     print("Scheduler running tick for ALL crypto algorithms...")
     db = SessionLocal()
     try:
-        portfolios = db.query(Portfolio).filter(Portfolio.is_deleted == 0, Portfolio.is_paused == 0, Portfolio.algo_type == 'crypto').all()
-        for p in portfolios:
-            engine.tick_engine(portfolio_id=p.id)
+        ids = [p.id for p in _active_crypto(db)]
+        for pid in ids:
+            if only is None or pid in only:
+                engine.tick_engine(portfolio_id=pid)
     except Exception as e:
         print(f"Error in run_crypto_ticks: {e}")
     finally:
         db.close()
+        _ROUND.release()
+
+CATCH_UP_AFTER = timedelta(minutes=3)                # after a start: on a deploy the old server may still be finishing the round
+CATCH_UP_WITHIN = timedelta(minutes=60)              # later than this the prices have moved on: wait for the next round
+CATCH_UP_TRIES = 2                                   # per round: a round that kills the server must not kill it for an hour
+
+def run_missed_round():
+    """Once after every start: run the current 4h round for the portfolios that have no log of it (the server died or restarted during it)."""
+    db, ids = SessionLocal(), []
+    try:
+        now = database.get_bkk_time().replace(tzinfo=None)
+        begin = (now - timedelta(hours=7)).replace(minute=0, second=0, microsecond=0)
+        begin = begin - timedelta(hours=begin.hour % 4) + timedelta(hours=7)          # 4h close in Thai time, like the logs
+        if now - begin > CATCH_UP_WITHIN or _ROUND.locked():
+            return
+        for p in _active_crypto(db):
+            done = db.query(database.EngineLog.id).filter(database.EngineLog.portfolio_id == p.id, database.EngineLog.timestamp >= begin).first()
+            if done is None and p.created_at and p.created_at.replace(tzinfo=None) < begin:
+                ids.append(p.id)
+        if not ids:
+            return
+        seen = state.get(db, "catch_up", default={}) or {}
+        tries = seen.get("tries", 0) if seen.get("round") == str(begin) else 0
+        if tries >= CATCH_UP_TRIES:
+            logger.error(f"round {begin:%d %b %H:%M} was cut off {tries + 1} times -> waiting for the next one")
+            return
+        state.put(db, "catch_up", {"round": str(begin), "tries": tries + 1})          # written down first: this try may die too
+        logger.warning(f"round {begin:%d %b %H:%M} is missing for portfolios {ids} -> running it now")
+    except Exception as e:
+        logger.error(f"check for a missed round failed: {e}")
+        return
+    finally:
+        db.close()
+    run_crypto_ticks(only=ids)
 
 def run_order_guard():
     """Every 20 s: protect limit fills and finish orders whose answer was lost (real Binance portfolios only)."""
@@ -287,6 +334,7 @@ async def lifespan(app: FastAPI):
     scheduler = BackgroundScheduler()
     # Dynamic schedulers based on algo_type
     scheduler.add_job(run_crypto_ticks, 'cron', hour='0,4,8,12,16,20', minute=0, second=20, timezone='UTC', misfire_grace_time=600)  # 20s after the 4h close so Binance has the bar
+    scheduler.add_job(run_missed_round, 'date', run_date=datetime.now(timezone.utc) + CATCH_UP_AFTER, misfire_grace_time=600)
     scheduler.add_job(run_order_guard, 'interval', seconds=20, max_instances=1, coalesce=True)
     scheduler.add_job(run_news_check, 'cron', minute=40, timezone='UTC', max_instances=1, coalesce=True)  # hourly history for the news status page, away from the 4h round
     # รันทุกวัน 18:30 New York (America/New_York จัดการ DST อัตโนมัติ)

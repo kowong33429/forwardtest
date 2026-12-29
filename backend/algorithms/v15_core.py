@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from algorithms import legs_core, n2_core
-from trading import market, n2_sources, news, state
+from trading import market, memory, n2_sources, news, state
 from trading import binance_futures as bf
 from trading.lots import Book, meta, set_meta, side_sign
 
@@ -185,20 +185,16 @@ def hot_listings(P, new, trail=0.2, size=0.05):                              # t
 
 def pump_scores(P, onb):                                                     # tools/pump.features + rule_scores
     c, h, l, q = P["close"], P["high"], P["low"], P["qvol"]
-    lr = np.log(c).diff()
-    age_days = _age_from_onboard(c.index, c.columns, onb) / 6
-    liq30 = np.log1p(q.rolling(180, min_periods=60).mean())
-    vol30 = lr.rolling(180, min_periods=60).std()
-    from_high90 = c / h.rolling(540, min_periods=120).max() - 1
-    range_squeeze = (h.rolling(42).max() / l.rolling(42).min()) / (h.rolling(360).max() / l.rolling(360).min())
-    avg = q / P["trades"].replace(0, np.nan)
-    avg_trade = np.log(avg.rolling(42).mean())
-    F = {k: v.astype("float32") for k, v in dict(vol30=vol30, age_days=age_days, range_squeeze=range_squeeze,
-                                                   from_high90=from_high90, avg_trade=avg_trade).items()}
-    ok = (q.rolling(42).mean() > 1e6 / 6) & (F["age_days"] >= 30) & liq30.notna()
     days = c.index[c.index.hour == 0]
-    r = lambda f, sgn: sgn * F[f].loc[days].where(ok.loc[days]).rank(axis=1, pct=True)
-    return r("vol30", 1) + r("age_days", -1) + r("range_squeeze", -1) + r("from_high90", -1) + r("avg_trade", -1)
+    day = lambda x: x.loc[days]                                              # only these rows are ranked: every full-size table is dropped at once (512 MB server)
+    age_days = day(_age_from_onboard(c.index, c.columns, onb) / 6).astype("float32")
+    ok = day(q.rolling(42).mean() > 1e6 / 6) & (age_days >= 30) & day(np.log1p(q.rolling(180, min_periods=60).mean()).notna())
+    r = lambda f, sgn: sgn * f.astype("float32").where(ok).rank(axis=1, pct=True)
+    s = r(day(np.log(c).diff().rolling(180, min_periods=60).std()), 1)       # vol30
+    s = s + r(age_days, -1)
+    s = s + r((day(h.rolling(42).max()) / day(l.rolling(42).min())) / (day(h.rolling(360).max()) / day(l.rolling(360).min())), -1)      # range_squeeze
+    s = s + r(day(c) / day(h.rolling(540, min_periods=120).max()) - 1, -1)   # from_high90
+    return s + r(np.log(day((q / P["trades"].replace(0, np.nan)).rolling(42).mean())), -1)                                              # avg_trade
 
 
 def pump_sleeve(P, onb, k=5, trail=0.35, max_bars=360, size=0.03):           # tools/sleeves.pump_sleeve
@@ -327,6 +323,9 @@ def snapshot(db, symbols=None, log=print):
     with _SIG_LOCK:
         if _SIG["bar"] == expect and _SIG["data"] is not None and symbols is None:
             return _SIG["data"]
+        if symbols is None:
+            _SIG.update(bar=None, data=None)        # last round's bars go before the new ones are loaded, not after
+            memory.trim()
         perps = market.exchange_info()
         onb = {s: i["onboard"] for s, i in perps.items()}
         new = [s for s, i in perps.items() if i["onboard"] >= market.now() - pd.Timedelta(days=NEW_WINDOW_DAYS)]
@@ -384,7 +383,9 @@ def snapshot(db, symbols=None, log=print):
                             data["close"][s] = float(df["close"].iloc[-1])
         data["n2"] = n2ev
         del P
-        import gc; gc.collect()
+        memory.trim()
+        if symbols is None and memory.report():
+            log(f"[MEMORY] {memory.report()} (server limit 512 MB)")
         if symbols is None:
             _SIG.update(bar=expect, data=data)
         log(f"[SIGNALS] bar {t} ok={ok} | listing e3 {sig['e3']} e6 {sig['e6']} flow {sig['flow']} re-short {sig['reshort']} "
