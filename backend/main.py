@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import traceback
 from datetime import datetime, timedelta, timezone
 import threading
+import time
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import text, inspect
 from typing import List
@@ -146,8 +147,16 @@ CATCH_UP_AFTER = timedelta(minutes=3)                # after a start: on a deplo
 CATCH_UP_WITHIN = timedelta(minutes=60)              # later than this the prices have moved on: wait for the next round
 CATCH_UP_TRIES = 2                                   # per round: a round that kills the server must not kill it for an hour
 
-def run_missed_round():
-    """Once after every start: run the current 4h round for the portfolios that have no log of it (the server died or restarted during it)."""
+REFUSED = "ERROR: Binance rate limit"                # a round that stopped before trading because Binance told this server to pause
+
+def run_refused_round():
+    """Every 5 minutes: a round that Binance refused is run again as soon as the pause is over (2 Jan 2027: a 48-minute pause cost the whole 03:00 round)."""
+    if market._blocked_until[0] <= time.time():
+        run_missed_round(refused_only=True)
+
+def run_missed_round(refused_only=False):
+    """Once after every start: run the current 4h round for the portfolios that have no log of it (the server died or restarted during it).
+    refused_only: just the portfolios whose last log of this round says that Binance refused it."""
     db, ids = SessionLocal(), []
     try:
         now = database.get_bkk_time().replace(tzinfo=None)
@@ -156,8 +165,9 @@ def run_missed_round():
         if now - begin > CATCH_UP_WITHIN or _ROUND.locked():
             return
         for p in _active_crypto(db):
-            done = db.query(database.EngineLog.id).filter(database.EngineLog.portfolio_id == p.id, database.EngineLog.timestamp >= begin).first()
-            if done is None and p.created_at and p.created_at.replace(tzinfo=None) < begin:
+            done = db.query(database.EngineLog).filter(database.EngineLog.portfolio_id == p.id, database.EngineLog.timestamp >= begin).order_by(database.EngineLog.timestamp.desc()).first()
+            refused = done is not None and REFUSED in (done.logs_json or "")
+            if (refused or (done is None and not refused_only)) and p.created_at and p.created_at.replace(tzinfo=None) < begin:
                 ids.append(p.id)
         if not ids:
             return
@@ -335,6 +345,7 @@ async def lifespan(app: FastAPI):
     # Dynamic schedulers based on algo_type
     scheduler.add_job(run_crypto_ticks, 'cron', hour='0,4,8,12,16,20', minute=0, second=20, timezone='UTC', misfire_grace_time=600)  # 20s after the 4h close so Binance has the bar
     scheduler.add_job(run_missed_round, 'date', run_date=datetime.now(timezone.utc) + CATCH_UP_AFTER, misfire_grace_time=600)
+    scheduler.add_job(run_refused_round, 'interval', minutes=5, max_instances=1, coalesce=True)
     scheduler.add_job(run_order_guard, 'interval', seconds=20, max_instances=1, coalesce=True)
     scheduler.add_job(run_news_check, 'cron', minute=40, timezone='UTC', max_instances=1, coalesce=True)  # hourly history for the news status page, away from the 4h round
     # รันทุกวัน 18:30 New York (America/New_York จัดการ DST อัตโนมัติ)
